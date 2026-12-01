@@ -297,6 +297,55 @@ final class AudioBridge {
     ) throws {
         self.sourceTimeBase = timeBase
 
+        let sourceChannels = codecpar.pointee.ch_layout.nb_channels
+        // Shallow value copy so the immutable `codecpar` can be passed to the
+        // layout API (which takes non-const pointers); never uninitialized,
+        // because a custom-order layout's channel map still belongs to codecpar.
+        var sourceParameterLayout = codecpar.pointee.ch_layout
+        var sourceLayout = AVChannelLayout()
+        defer { av_channel_layout_uninit(&sourceLayout) }
+        if sourceChannels > 0, av_channel_layout_check(&sourceParameterLayout) != 0 {
+            try FFmpegError.check(
+                av_channel_layout_copy(&sourceLayout, &sourceParameterLayout),
+                "av_channel_layout_copy(source)"
+            )
+        } else {
+            // TrueHD/DTS can report an unresolved layout before the first frame
+            // is decoded. The resampler reconfigures its *input* side per
+            // frame, but the encoder's layout is fixed here — and promised in
+            // the master's CHANNELS — so the guess is the encoder's width:
+            // 5.1 for a compressed target, which cannot carry more anyway;
+            // 7.1 for flac, where guessing 5.1 would fold the 7.1 the host
+            // asked to keep (a narrower source is upmixed with silent
+            // channels, which loses nothing). Its "2.1" for three channels
+            // never reaches aac or flac: both key on the channel count alone.
+            let guess: Int32 = targetCodec == AV_CODEC_ID_FLAC ? 8 : 6
+            av_channel_layout_default(&sourceLayout, sourceChannels > 0 ? sourceChannels : guess)
+        }
+
+        var bed: HeadphoneVirtualizer.Bed?
+        if virtualizesForHeadphones {
+            // A count-only layout names no channels; read it as FFmpeg's
+            // default for the count, which is what swresample assumes too.
+            if sourceLayout.order == AV_CHANNEL_ORDER_UNSPEC {
+                let count = sourceLayout.nb_channels
+                av_channel_layout_uninit(&sourceLayout)
+                av_channel_layout_default(&sourceLayout, count)
+            }
+            // Like the boost's, a precheck on the declared layout: decoded
+            // frames of another layout are folded into this bed by the
+            // resampler rather than failing the rendition.
+            // Before any codec context is allocated: a throwing init never
+            // reaches `deinit`, so a refusal after them would leak both.
+            guard let found = HeadphoneVirtualizer.bed(for: sourceLayout) else {
+                throw Failure.headphonesIneligible("\(Self.describe(sourceLayout)) is not a 5.1 or 7.1 bed")
+            }
+            guard HeadphoneVirtualizer.isAvailable else {
+                throw Failure.headphonesIneligible("AUSpatialMixer is not available on this system")
+            }
+            bed = found
+        }
+
         // Decoder.
         let codecID = codecpar.pointee.codec_id
         guard let decoder = avcodec_find_decoder(codecID) else {
@@ -324,32 +373,6 @@ final class AudioBridge {
         }
         encoderCtx = encCtx
 
-        let sourceChannels = codecpar.pointee.ch_layout.nb_channels
-        // Shallow value copy so the immutable `codecpar` can be passed to the
-        // layout API (which takes non-const pointers); never uninitialized,
-        // because a custom-order layout's channel map still belongs to codecpar.
-        var sourceParameterLayout = codecpar.pointee.ch_layout
-        var sourceLayout = AVChannelLayout()
-        defer { av_channel_layout_uninit(&sourceLayout) }
-        if sourceChannels > 0, av_channel_layout_check(&sourceParameterLayout) != 0 {
-            try FFmpegError.check(
-                av_channel_layout_copy(&sourceLayout, &sourceParameterLayout),
-                "av_channel_layout_copy(source)"
-            )
-        } else {
-            // TrueHD/DTS can report an unresolved layout before the first frame
-            // is decoded. The resampler reconfigures its *input* side per
-            // frame, but the encoder's layout is fixed here — and promised in
-            // the master's CHANNELS — so the guess is the encoder's width:
-            // 5.1 for a compressed target, which cannot carry more anyway;
-            // 7.1 for flac, where guessing 5.1 would fold the 7.1 the host
-            // asked to keep (a narrower source is upmixed with silent
-            // channels, which loses nothing). Its "2.1" for three channels
-            // never reaches aac or flac: both key on the channel count alone.
-            let guess: Int32 = targetCodec == AV_CODEC_ID_FLAC ? 8 : 6
-            av_channel_layout_default(&sourceLayout, sourceChannels > 0 ? sourceChannels : guess)
-        }
-
         if let dialogueBoost {
             guard DialogueBoostFilter.isAvailable else {
                 throw Failure.dialogueBoostIneligible("this FFmpeg build has no pan filter")
@@ -375,29 +398,11 @@ final class AudioBridge {
             boostFilter = DialogueBoostFilter(level: dialogueBoost, nightMode: nightMode, timeBase: timeBase)
         }
 
-        var bed: HeadphoneVirtualizer.Bed?
         // Held locally until `self` is fully initialized (the end of `init`),
         // where it becomes `bedLayout`.
         var bedSource = AVChannelLayout()
         defer { av_channel_layout_uninit(&bedSource) }
-        if virtualizesForHeadphones {
-            // A count-only layout names no channels; read it as FFmpeg's
-            // default for the count, which is what swresample assumes too.
-            if sourceLayout.order == AV_CHANNEL_ORDER_UNSPEC {
-                let count = sourceLayout.nb_channels
-                av_channel_layout_uninit(&sourceLayout)
-                av_channel_layout_default(&sourceLayout, count)
-            }
-            // Like the boost's, a precheck on the declared layout: decoded
-            // frames of another layout are folded into this bed by the
-            // resampler rather than failing the rendition.
-            guard let found = HeadphoneVirtualizer.bed(for: sourceLayout) else {
-                throw Failure.headphonesIneligible("\(Self.describe(sourceLayout)) is not a 5.1 or 7.1 bed")
-            }
-            guard HeadphoneVirtualizer.isAvailable else {
-                throw Failure.headphonesIneligible("AUSpatialMixer is not available on this system")
-            }
-            bed = found
+        if bed != nil {
             try FFmpegError.check(av_channel_layout_copy(&bedSource, &sourceLayout), "av_channel_layout_copy(bed)")
             // What the encoder is negotiated for: the two ears. The channel
             // cap has nothing left to narrow.
@@ -480,7 +485,7 @@ final class AudioBridge {
         }
         encoderFrame = try Self.makeEncoderFrame(encCtx, frameSize: frameSize)
 
-        if let bed {
+        if bed != nil {
             // The renderer writes Float32 planes straight into the FIFO's
             // input; an encoder that wanted anything else would read them as
             // noise. AAC's only format is FLTP, so this guards a future target.
