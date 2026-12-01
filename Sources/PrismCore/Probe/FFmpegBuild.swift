@@ -28,8 +28,8 @@ import Libswscale
 /// missing" is unreproducible without knowing which build was asked; the same
 /// report with `summary` attached usually needs no round trip at all.
 ///
-/// Nothing here reads media or opens anything — it is four `*_version()` calls
-/// and a string, cheap enough for a host to log at launch and to put behind a
+/// Nothing here reads media or opens anything — it is a handful of `*_version()`
+/// and codec-lookup calls and a string, cheap enough for a host to log at launch and to put behind a
 /// diagnostics screen:
 ///
 /// ```swift

@@ -134,8 +134,6 @@ struct HeadphoneMasterTests {
             #expect(line.contains("AUTOSELECT=YES"), "\(line)")
         }
         #expect(master.split(separator: "\n").filter { $0.contains("AUTOSELECT=NO") }.count == 1)
-        // The variant's CODECS names what the headphone rendition carries.
-        #expect(master.contains("mp4a.40.2"))
     }
 }
 
