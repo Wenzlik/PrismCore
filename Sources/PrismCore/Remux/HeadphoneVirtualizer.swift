@@ -344,7 +344,7 @@ final class HeadphoneVirtualizer {
         lowPass.reset()
     }
 
-    private func set<Value>(
+    private func set<Value: BitwiseCopyable>(
         _ property: AudioUnitPropertyID, _ scope: AudioUnitScope, _ value: Value, _ what: String
     ) throws {
         var value = value
