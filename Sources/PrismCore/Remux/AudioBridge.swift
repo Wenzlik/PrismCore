@@ -199,6 +199,15 @@ final class AudioBridge {
         avcodec_find_decoder(codecID) != nil && isEncoderAvailable
     }
 
+    /// Can this build decode `codecID` and encode the headphone rendition's
+    /// AAC — the boost question with the encoder the headphone rendition
+    /// actually uses (FFmpeg's native `aac`, in every build).
+    static func canDecodeForHeadphones(codecID: AVCodecID) -> Bool {
+        avcodec_find_decoder(codecID) != nil && hasAACEncoder
+    }
+
+    static var hasAACEncoder: Bool { findEncoder(AV_CODEC_ID_AAC) != nil }
+
     // MARK: - State
 
     /// Readable for the tests that check what the decoder was opened with.

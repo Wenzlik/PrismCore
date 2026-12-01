@@ -5,6 +5,29 @@ import CoreAudio
 import Foundation
 import Libavutil
 
+/// One produced headphone (binaural virtual surround) rendition, as the
+/// session reports it to the host: the exact `NAME` the master declares —
+/// the `displayName` of the matching `AVMediaSelectionOption` — and the
+/// source stream it is rendered from (the DEFAULT track's).
+///
+/// The rendition is `AUTOSELECT=NO` and carries no characteristic, so
+/// AVFoundation never picks it by itself: binaural stereo is wrong on
+/// speakers, and on AirPods with Spatial Audio it would be spatialized a
+/// second time. The host selects it for a plain headphone route and keeps
+/// `AVPlayerItem.allowedAudioSpatializationFormats` at `.multichannel`
+/// (no stereo) while it plays.
+public struct HeadphoneRendition: Sendable, Equatable {
+    /// `AudioTrackInfo.streamIndex` of the track the rendition renders.
+    public let streamIndex: Int
+    public let name: String
+
+    /// What the rendition's `NAME` appends to the base track's name, as the
+    /// dialogue-boost levels do. User-facing in AVKit's own picker; a host
+    /// building its own UI should match `name` from
+    /// `PrismCoreSession.headphoneRenditions` instead of parsing it.
+    public static let nameSuffix = "Headphones / Virtual Surround"
+}
+
 /// Renders a 5.1 or 7.1 bed binaurally — every channel a virtual speaker
 /// around the listener, heard through headphones — with Apple's
 /// `AUSpatialMixer`, driven offline from the producer thread.
