@@ -900,25 +900,33 @@ final class AudioRenditionWriter {
     /// failing that the language, spelled out in the viewer's locale ("Czech",
     /// not "ces"); failing that an ordinal, which at least distinguishes the
     /// tracks from each other. A boost rendition appends its level's suffix so
-    /// the two stay tellable-apart in AVKit's own picker — and NAME must be
-    /// unique within the group anyway — which a suffix alone cannot promise
-    /// (a source track may already be titled "Main (Headphones / Virtual
-    /// Surround)"), so the remuxer settles the final name with
-    /// `makeNamesUnique` once the whole group is known.
+    /// the two stay tellable-apart in AVKit's own picker. A derived NAME must
+    /// also not repeat one already in the group, which a suffix alone cannot
+    /// promise (a source track may already be titled "Main (Headphones /
+    /// Virtual Surround)"), so the remuxer settles it with `makeNamesUnique`
+    /// once the whole group is known. Base tracks keep their name as is.
     var renditionName: String { uniqueName ?? derivedName }
 
     private var uniqueName: String?
 
-    /// Gives every rendition of one group a distinct `NAME`, in group order:
-    /// the first keeps its derived name, a later collision gets " 2", " 3", …
-    /// — the base tracks come first, so it is a derived rendition that moves.
+    /// Settles `NAME` for the derived renditions (boost / headphones) of one
+    /// group: a derived name that collides with any name already in the group
+    /// — a base track's, or an earlier derived one's — gets " 2", " 3", …
     /// Without it a host picking "the rendition named X" (as the
     /// `headphoneRenditions` / `dialogueBoostRenditions` reports invite) could
-    /// land on the source track instead. Case-insensitive, like the
-    /// subtitles' `withUniqueNames`: two spellings are one row in a menu.
+    /// land on the source track instead. Base tracks are never renamed, even
+    /// when two share a NAME: hosts look them up by the NAME 4.0.9 gave them
+    /// (`cachedAudio(renditionName:)`), so with no derived rendition in the
+    /// group nothing changes. Case-insensitive, like the subtitles'
+    /// `withUniqueNames`: two spellings are one row in a menu.
     static func makeNamesUnique(_ renditions: [AudioRenditionWriter]) {
-        var used: Set<String> = []
-        for rendition in renditions {
+        let isDerived = { (r: AudioRenditionWriter) in
+            r.route.mode.dialogueBoostLevel != nil || r.route.mode == .headphones
+        }
+        // All base names first, so a derived rendition listed before a base
+        // track still cannot take that track's NAME.
+        var used = Set(renditions.filter { !isDerived($0) }.map { $0.derivedName.lowercased() })
+        for rendition in renditions where isDerived(rendition) {
             let derived = rendition.derivedName
             var name = derived
             var ordinal = 2

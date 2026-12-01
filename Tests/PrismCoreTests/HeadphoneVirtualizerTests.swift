@@ -131,6 +131,39 @@ struct HeadphoneRoutingTests {
         ))
         #expect(group[1].headphoneInfo == nil)
     }
+
+    @Test("Two source tracks sharing a NAME both keep it, with or without a headphone rendition")
+    func duplicateBaseNamesAreUnchanged() {
+        func writer(_ codec: String, index: Int32, mode: HLSRemuxer.AudioRouteMode, ordinal: Int) -> AudioRenditionWriter {
+            AudioRenditionWriter(
+                route: .init(index: index, mode: mode),
+                track: AudioTrackInfo(
+                    streamIndex: Int(index), codecName: codec, profileName: nil,
+                    channelCount: 6, channelLayoutDescription: "5.1",
+                    sampleRate: 48_000, language: "en", title: "English",
+                    isObjectAudio: false, copyability: .streamCopy
+                ),
+                ordinal: ordinal, parent: FileManager.default.temporaryDirectory
+            )
+        }
+        // Virtualizer off: the group is base tracks only, exactly as in 4.0.9.
+        let off = [
+            writer("truehd", index: 1, mode: .streamCopy, ordinal: 0),
+            writer("eac3", index: 2, mode: .streamCopy, ordinal: 1),
+        ]
+        AudioRenditionWriter.makeNamesUnique(off)
+        #expect(off.map { $0.rendition(groupID: "aud", isDefault: false).name } == ["English", "English"])
+
+        // Virtualizer on: the base tracks still keep theirs; only the derived one is settled.
+        let on = [
+            writer("truehd", index: 1, mode: .streamCopy, ordinal: 0),
+            writer("eac3", index: 2, mode: .streamCopy, ordinal: 1),
+            writer("eac3", index: 2, mode: .headphones, ordinal: 2),
+        ]
+        AudioRenditionWriter.makeNamesUnique(on)
+        #expect(on.map { $0.rendition(groupID: "aud", isDefault: false).name }
+            == ["English", "English", "English (Headphones / Virtual Surround)"])
+    }
 }
 
 @Suite("Headphone rendition master")
