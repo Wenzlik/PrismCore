@@ -102,6 +102,35 @@ struct HeadphoneRoutingTests {
         #expect(boost.autoselect)
         #expect(boost.characteristics == [dialogueBoostCharacteristic])
     }
+
+    @Test("A source track already titled like the headphone rendition keeps its NAME; the rendition moves")
+    func collidingNameIsMadeUnique() {
+        func writer(_ title: String, index: Int32, mode: HLSRemuxer.AudioRouteMode, ordinal: Int) -> AudioRenditionWriter {
+            AudioRenditionWriter(
+                route: .init(index: index, mode: mode),
+                track: AudioTrackInfo(
+                    streamIndex: Int(index), codecName: "eac3", profileName: nil,
+                    channelCount: 6, channelLayoutDescription: "5.1",
+                    sampleRate: 48_000, language: "en", title: title,
+                    isObjectAudio: false, copyability: .streamCopy
+                ),
+                ordinal: ordinal, parent: FileManager.default.temporaryDirectory
+            )
+        }
+        let group = [
+            writer("Main", index: 1, mode: .streamCopy, ordinal: 0),
+            writer("Main (Headphones / Virtual Surround)", index: 2, mode: .streamCopy, ordinal: 1),
+            writer("Main", index: 1, mode: .headphones, ordinal: 2),
+        ]
+        AudioRenditionWriter.makeNamesUnique(group)
+        let names = group.map { $0.rendition(groupID: "aud", isDefault: false).name }
+        #expect(names == ["Main", "Main (Headphones / Virtual Surround)", "Main (Headphones / Virtual Surround) 2"])
+        // The report names exactly what the master declares.
+        #expect(group[2].headphoneInfo == HeadphoneRendition(
+            streamIndex: 1, name: "Main (Headphones / Virtual Surround) 2"
+        ))
+        #expect(group[1].headphoneInfo == nil)
+    }
 }
 
 @Suite("Headphone rendition master")

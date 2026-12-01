@@ -901,8 +901,36 @@ final class AudioRenditionWriter {
     /// not "ces"); failing that an ordinal, which at least distinguishes the
     /// tracks from each other. A boost rendition appends its level's suffix so
     /// the two stay tellable-apart in AVKit's own picker — and NAME must be
-    /// unique within the group anyway.
-    var renditionName: String {
+    /// unique within the group anyway — which a suffix alone cannot promise
+    /// (a source track may already be titled "Main (Headphones / Virtual
+    /// Surround)"), so the remuxer settles the final name with
+    /// `makeNamesUnique` once the whole group is known.
+    var renditionName: String { uniqueName ?? derivedName }
+
+    private var uniqueName: String?
+
+    /// Gives every rendition of one group a distinct `NAME`, in group order:
+    /// the first keeps its derived name, a later collision gets " 2", " 3", …
+    /// — the base tracks come first, so it is a derived rendition that moves.
+    /// Without it a host picking "the rendition named X" (as the
+    /// `headphoneRenditions` / `dialogueBoostRenditions` reports invite) could
+    /// land on the source track instead. Case-insensitive, like the
+    /// subtitles' `withUniqueNames`: two spellings are one row in a menu.
+    static func makeNamesUnique(_ renditions: [AudioRenditionWriter]) {
+        var used: Set<String> = []
+        for rendition in renditions {
+            let derived = rendition.derivedName
+            var name = derived
+            var ordinal = 2
+            while !used.insert(name.lowercased()).inserted {
+                name = "\(derived) \(ordinal)"
+                ordinal += 1
+            }
+            rendition.uniqueName = name
+        }
+    }
+
+    private var derivedName: String {
         if let level = route.mode.dialogueBoostLevel {
             return "\(baseRenditionName) (\(level.renditionNameSuffix))"
         }

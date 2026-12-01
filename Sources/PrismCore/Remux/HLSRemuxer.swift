@@ -1707,6 +1707,9 @@ final class HLSRemuxer: @unchecked Sendable {
                 // the master the moment it appears, and a lazy rendition it
                 // did not know about would hold the gate for an init that is
                 // not coming until someone arms it.
+                // Names settled first: the master, the reports and the
+                // name → directory map below must all read the same NAME.
+                AudioRenditionWriter.makeNamesUnique(renditions)
                 renditionsLock.withLock {
                     storedRenditionsByDirectory = Dictionary(
                         uniqueKeysWithValues: renditions.map { ($0.directoryName, $0) }
