@@ -8,6 +8,48 @@ source-compatible.)
 
 ## [Unreleased]
 
+### Added
+
+- **Headphone (binaural virtual surround) rendition, opt-in** (Aether #3946,
+  phase 1). `headphoneVirtualizer: true` on the session
+  (`Options.headphoneVirtualizer`, default off) derives one extra rendition
+  from the default track, `"<track> (Headphones / Virtual Surround)"`: the
+  track's 5.1 or 7.1 bed is decoded, rendered binaurally with Apple's
+  `AUSpatialMixer` (`HeadphoneVirtualizer`: one input bus in `AmbienceBed`
+  mode, `UseOutputType` + headphones, head tracking off, personalized HRTF
+  `auto` where the OS has it, pulled synchronously from the producer thread —
+  no `AVAudioEngine`, frames out = frames in) and encoded AAC-LC stereo
+  (`mp4a.40.2`, `CHANNELS="2"`). It is produced exactly like a dialogue-boost
+  level: its own decoder (stream-copied EAC3/AC3 5.1 works too), lazy in a
+  planned session, suspended once left, omitted from a sequential session and
+  the muxed shape; the base track is untouched. FFmpeg's lone back pair
+  ("5.1") is placed as side surrounds Ls/Rs — as rear surrounds it would sit
+  behind the head; 7.1 keeps BL/BR as Rls/Rrs. The LFE bypasses the mixer
+  (whether `AmbienceBed` keeps it is undocumented) and is low-passed at
+  120 Hz into both ears; the output carries −3 dB of headroom. Stereo and mono
+  tracks, other layouts (6.1, 7.1.4, …) and systems where the mixer does not
+  initialize get no rendition — the master never promises one it cannot make.
+- **`AUTOSELECT` per audio rendition** (`MasterPlaylistBuilder.AudioRendition
+  .autoselect`). Every rendition keeps `AUTOSELECT=YES` except the headphone
+  one, which is `AUTOSELECT=NO`, `DEFAULT=NO` with no characteristic, so
+  AVFoundation never selects binaural stereo for a speaker route, or for
+  AirPods that would spatialize it a second time. The host selects it for a
+  plain headphone route and keeps `allowedAudioSpatializationFormats` at
+  `.multichannel` while it plays.
+- `PrismCoreSession.headphoneRenditions` (exact `NAME` + source stream index,
+  same lifecycle as `dialogueBoostRenditions`),
+  `PrismCoreSession.isHeadphoneVirtualizerAvailable`,
+  `FFmpegBuild.Capabilities.hasHeadphoneVirtualizer` (and its summary line),
+  `AudioRenditionProduction.headphones` (`#1/headphones` in the summary), and
+  the diagnostic report's `options.headphoneVirtualizer`,
+  `engine.capabilities.hasHeadphoneVirtualizer` and per-rendition
+  `headphones` flag.
+
+Not measured yet: the renderer's latency and CPU on device (estimate 2–4 min
+of CPU per hour of 7.1 on an M2), and a listening test. The Atmos heights
+(7.1.4 through `HeightsBridge`), an HRTF choice and a level option are later
+phases.
+
 ## [4.0.9] — 2026-11-25
 
 Source-compatible: retention anchored on the player's read front, per-path

@@ -76,6 +76,7 @@ table: the app's name, a link, and its platforms.
 | TrueHD Atmos / DTS:X | **Objects are not preserved** — no public Apple API takes them from an app and no shippable encoder writes JOC (see *Dolby Atmos from TrueHD*). The bed is: 5.1 by default, the full 7.1 with `.lossless`. **Opt-in for TrueHD only:** `objectAudioRendering: .heights` renders its objects to 7.1.4 (or, where the render cannot place the metadata, derives 7.1.4 from the stream's 7.1, guided by its objects) and serves APAC, so the heights play (see *TrueHD Atmos with heights*; `.renderedHeights`). Each track says which in `audioTrackDeliveries[…].objectAudio` (`.preserved` / `.notPreserved` / `.none`). TrueHD Atmos is read off the stream's major sync, for every TrueHD track, selected or not. DTS:X still relies on the container's claim, because there is no bitstream reader for it yet |
 | Multi-audio | Every viable track becomes an HLS alternate rendition with its language, name and channel count, so AVPlayer gets a real `AVMediaSelectionGroup` to switch on. `preferredAudioLanguage:` decides which one is `DEFAULT`, so playback starts in the right language instead of switching visibly after it. The software path switches too: `SoftwarePlaybackPipeline.selectAudioTrack(streamIndex:)` swaps the decoder mid-playback without touching the clock or the picture |
 | Dialogue boost | Opt-in (`dialogueBoost:` on the session): extra "Dialogue Boost" renditions derived from the default track — which is the `preferredAudioLanguage:` track when one matched — decoded, centre channel favoured (bed −6 dB / −12 dB), re-encoded to EAC3 — marked `public.accessibility.enhances-speech-intelligibility` so hosts find them by characteristic. Engine-side because AVFoundation ignores `audioMix`/audio taps on HLS items. The base track stays bit-for-bit (Atmos included). An AC3 / EAC3 source is decoded without its dynamic range compression (`drc_scale` 0) — the full dynamics the stream-copied base plays at, as is every AC3 / EAC3 decode in the engine (software path, cached audio clips). Needs the `eac3` encoder and a centre-channel source; stereo would need `dialoguenhance`, which current builds don't ship |
+| Headphones (virtual surround) | Opt-in (`headphoneVirtualizer: true` on the session, `Options.headphoneVirtualizer`): one extra rendition `"<track> (Headphones / Virtual Surround)"` derived from the default track like a dialogue-boost level — its 5.1 or 7.1 bed rendered binaurally by Apple's `AUSpatialMixer` (headphone HRTF, personalized where the system has one, no head tracking; LFE low-passed into both ears; −3 dB) and encoded AAC-LC stereo. Declared `AUTOSELECT=NO`, `DEFAULT=NO`, no characteristic, so AVFoundation never picks it: the host selects it by the exact name in `session.headphoneRenditions` when the route is wired/Bluetooth headphones, **not** on AirPods/Beats with Spatial Audio (or sets `AVPlayerItem.allowedAudioSpatializationFormats = .multichannel` while it plays — binaural stereo must not be spatialized again). Stereo/mono tracks, other layouts and systems without the mixer (`PrismCoreSession.isHeadphoneVirtualizerAvailable`) get none |
 | Night mode / channel cap | Opt-in (`bridgedAudioProcessing:` on the session) for audio PrismCore re-encodes only — bridged tracks and dialogue-boost renditions; stream-copied tracks are never touched. `nightMode` compresses loud passages downward (`acompressor`, no make-up gain); `maxChannels` folds wider tracks down (`2` for stereo) and `CHANNELS` says so |
 | Audio description | A track flagged visual-impaired in the container is declared `CHARACTERISTICS="public.accessibility.describes-video"` (`AudioTrackInfo.isAudioDescription`) |
 | Subtitles (text) | SubRip / ASS / SSA / WebVTT / mov_text converted during the remux read into segmented WebVTT renditions, cut on the video's own boundaries — so text survives PiP and AirPlay instead of living in a host overlay. ASS inline italics / bold / underline become WebVTT tags; `\an` / `\pos` placement and a WebVTT track's own cue settings ride the timing line, so a caption authored at the top of the frame stays there. External `.srt` / `.vtt` register as first-class renditions |
@@ -1230,8 +1231,8 @@ library with the header version beside it whenever the two disagree, FFmpeg's ow
 version string, and the capability answers that change what this engine does with
 a source: the `eac3` encoder (without it the audio bridge encodes AAC 5.1, which
 keeps the remux but cannot be passed through to a receiver), the AV1
-decoder and whether this device has hardware for it, dialogue boost, the GPU
-deinterlacer, and whether re-opens can skip Matroska attachments:
+decoder and whether this device has hardware for it, dialogue boost, the
+headphone virtualizer (an OS answer: `AUSpatialMixer`), the GPU deinterlacer, and whether re-opens can skip Matroska attachments:
 
 ```swift
 print(FFmpegBuild.summary)
@@ -1243,6 +1244,7 @@ print(FFmpegBuild.summary)
 //   audio bridge: eac3
 //   av1 decoder: libdav1d (hardware: no)
 //   dialogue boost: yes
+//   headphone virtualizer: yes
 //   gpu deinterlacer: yadif_videotoolbox
 //   mkv attachment skip: yes
 ```
