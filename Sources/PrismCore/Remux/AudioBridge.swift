@@ -485,7 +485,7 @@ final class AudioBridge {
         }
         encoderFrame = try Self.makeEncoderFrame(encCtx, frameSize: frameSize)
 
-        if bed != nil {
+        if let bed {
             // The renderer writes Float32 planes straight into the FIFO's
             // input; an encoder that wanted anything else would read them as
             // noise. AAC's only format is FLTP, so this guards a future target.
