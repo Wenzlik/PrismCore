@@ -493,7 +493,7 @@ struct HeadphoneSessionTests {
         guard PrismCoreSession.isHeadphoneVirtualizerAvailable else {
             #expect(reported.isEmpty)
             #expect(!master.contains(HeadphoneRendition.nameSuffix))
-            #expect(!productions.contains(where: \.headphones))
+            #expect(!productions.contains(where: { $0.headphones }))
             return
         }
         let rendition = try #require(reported.first)
@@ -509,7 +509,7 @@ struct HeadphoneSessionTests {
         #expect(!others.isEmpty)
         for other in others { #expect(other.contains("AUTOSELECT=YES"), "\(other)") }
         // Derived from the DEFAULT track, and lazy: nothing runs until a fetch arms it.
-        let derived = try #require(productions.first(where: \.headphones))
+        let derived = try #require(productions.first(where: { $0.headphones }))
         #expect(derived.streamIndex == rendition.streamIndex)
         #expect(derived.streamIndex == productions.first?.streamIndex)
         #expect(derived.production == .lazy)
