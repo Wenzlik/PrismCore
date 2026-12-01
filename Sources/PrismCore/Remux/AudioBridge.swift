@@ -80,6 +80,10 @@ final class AudioBridge {
         /// no centre channel to favour (stereo/mono), or a layout `pan` can't
         /// express. The rendition is skipped; the base track is unaffected.
         case dialogueBoostIneligible(String)
+        /// The headphone virtualizer was asked of a track it does not place —
+        /// not a 5.1 or 7.1 bed — or on a system without `AUSpatialMixer`.
+        /// The rendition is skipped; the base track is unaffected.
+        case headphonesIneligible(String)
         case allocationFailed(String)
 
         var description: String {
@@ -92,6 +96,8 @@ final class AudioBridge {
                 return "no encoder channel layout fits \(count) source channels"
             case .dialogueBoostIneligible(let why):
                 return "dialogue boost is not applicable: \(why)"
+            case .headphonesIneligible(let why):
+                return "headphone virtualizer is not applicable: \(why)"
             case .allocationFailed(let what):
                 return "\(what) allocation failed"
             }
@@ -224,6 +230,16 @@ final class AudioBridge {
     /// abuffersink` before the resampler.
     private var boostFilter: DialogueBoostFilter?
 
+    /// Present only on a headphone rendition's bridge: the resampler lands
+    /// the source's bed (`bedLayout`, FLTP at the encoder's rate) in
+    /// `bedData`, the virtualizer renders it into `convertedData` as stereo,
+    /// and the FIFO never sees the bed. Same sample count in and out, so the
+    /// clock and the FIFO framing are the plain bridge's.
+    private var virtualizer: HeadphoneVirtualizer?
+    private var bedLayout = AVChannelLayout()
+    private var bedData: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?
+    private var bedCapacity: Int32 = 0
+
     private var clock: BridgeClock
     private var chunker: FrameChunker
 
@@ -257,11 +273,16 @@ final class AudioBridge {
     ///     instead of serving a duplicate of the base track.
     ///   - processing: night mode and the channel cap
     ///     (`BridgedAudioProcessing`); the default changes nothing.
+    ///   - virtualizesForHeadphones: render the source's 5.1/7.1 bed
+    ///     binaurally (`HeadphoneVirtualizer`) and encode stereo. Throws
+    ///     `headphonesIneligible` for any other layout, or where the mixer
+    ///     is unavailable, so the caller skips the rendition.
     init(
         codecpar: UnsafePointer<AVCodecParameters>,
         timeBase: AVRational,
         globalHeader: Bool,
         dialogueBoost: DialogueBoostLevel? = nil,
+        virtualizesForHeadphones: Bool = false,
         targetCodec: AVCodecID = AudioBridge.defaultTargetCodec,
         processing: BridgedAudioProcessing = .init()
     ) throws {
@@ -345,6 +366,36 @@ final class AudioBridge {
             boostFilter = DialogueBoostFilter(level: dialogueBoost, nightMode: nightMode, timeBase: timeBase)
         }
 
+        var bed: HeadphoneVirtualizer.Bed?
+        // Held locally until `self` is fully initialized (the end of `init`),
+        // where it becomes `bedLayout`.
+        var bedSource = AVChannelLayout()
+        defer { av_channel_layout_uninit(&bedSource) }
+        if virtualizesForHeadphones {
+            // A count-only layout names no channels; read it as FFmpeg's
+            // default for the count, which is what swresample assumes too.
+            if sourceLayout.order == AV_CHANNEL_ORDER_UNSPEC {
+                let count = sourceLayout.nb_channels
+                av_channel_layout_uninit(&sourceLayout)
+                av_channel_layout_default(&sourceLayout, count)
+            }
+            // Like the boost's, a precheck on the declared layout: decoded
+            // frames of another layout are folded into this bed by the
+            // resampler rather than failing the rendition.
+            guard let found = HeadphoneVirtualizer.bed(for: sourceLayout) else {
+                throw Failure.headphonesIneligible("\(Self.describe(sourceLayout)) is not a 5.1 or 7.1 bed")
+            }
+            guard HeadphoneVirtualizer.isAvailable else {
+                throw Failure.headphonesIneligible("AUSpatialMixer is not available on this system")
+            }
+            bed = found
+            try FFmpegError.check(av_channel_layout_copy(&bedSource, &sourceLayout), "av_channel_layout_copy(bed)")
+            // What the encoder is negotiated for: the two ears. The channel
+            // cap has nothing left to narrow.
+            av_channel_layout_uninit(&sourceLayout)
+            av_channel_layout_default(&sourceLayout, 2)
+        }
+
         // The cap narrows what the encoder is negotiated for, after the boost
         // precheck read the real layout: the boost works on decoded frames,
         // and the resampler folds its output down to the capped layout.
@@ -419,6 +470,17 @@ final class AudioBridge {
             throw Failure.allocationFailed("bridge frame/packet")
         }
         encoderFrame = try Self.makeEncoderFrame(encCtx, frameSize: frameSize)
+
+        if let bed {
+            // The renderer writes Float32 planes straight into the FIFO's
+            // input; an encoder that wanted anything else would read them as
+            // noise. AAC's only format is FLTP, so this guards a future target.
+            guard encCtx.pointee.sample_fmt == AV_SAMPLE_FMT_FLTP, channels == 2 else {
+                throw Failure.headphonesIneligible("the encoder does not take planar float stereo")
+            }
+            try FFmpegError.check(av_channel_layout_copy(&bedLayout, &bedSource), "av_channel_layout_copy(bed)")
+            virtualizer = try HeadphoneVirtualizer(bed: bed, sampleRate: Double(encCtx.pointee.sample_rate))
+        }
     }
 
     deinit {
@@ -428,6 +490,13 @@ final class AudioBridge {
     func close() {
         boostFilter?.close()
         boostFilter = nil
+        virtualizer = nil
+        av_channel_layout_uninit(&bedLayout)
+        if bedData != nil {
+            av_freep(&bedData!.pointee)
+            av_freep(&bedData)
+            bedCapacity = 0
+        }
         av_frame_free(&decodedFrame)
         av_frame_free(&encoderFrame)
         av_packet_free(&encodedPacket)
@@ -494,6 +563,7 @@ final class AudioBridge {
         swrInFormat = AV_SAMPLE_FMT_NONE
         swrInRate = 0
         boostFilter?.reset()
+        virtualizer?.reset()
         chunker.reset()
         clock.reset()
         try reopenEncoderIfItKeepsFrames()
@@ -570,6 +640,7 @@ final class AudioBridge {
         let to = avcodec_get_name(encoderCtx.pointee.codec_id).map { String(cString: $0) } ?? "?"
         let boost = (boostFilter?.level.map { " + dialogue boost (\($0.rawValue))" } ?? "")
             + (boostFilter?.nightMode == true ? " + night mode" : "")
+            + (virtualizer != nil ? " + headphone virtualizer" : "")
         return "\(from) \(Self.describe(decoderCtx.pointee.ch_layout))"
             + " → \(to) \(Self.describe(encoderCtx.pointee.ch_layout))"
             + (encoderCtx.pointee.bit_rate > 0 ? " @ \(encoderCtx.pointee.bit_rate / 1000) kbps" : " lossless")
@@ -694,6 +765,7 @@ final class AudioBridge {
         } else {
             if let decoderCtx { avcodec_flush_buffers(decoderCtx) }
             boostFilter?.reset()
+            virtualizer?.reset()
             // The end of the source either way: `flush` has nothing left to drain.
             if final { inputDrained = true }
         }
@@ -735,6 +807,7 @@ final class AudioBridge {
         if swrCtx != nil { swr_free(&swrCtx) }
         swrInFormat = AV_SAMPLE_FMT_NONE
         swrInRate = 0
+        virtualizer?.reset()
         chunker.reset()
         clock.reset()
         try reopenEncoderIfItKeepsFrames()
@@ -790,12 +863,26 @@ final class AudioBridge {
             swr_free(&swrCtx)
         }
 
+        // A headphone bridge resamples into the bed the virtualizer places,
+        // not into the encoder's stereo: folded first, there would be nothing
+        // left to place.
+        let headphones = virtualizer != nil
+        var outputLayout = AVChannelLayout()
+        defer { av_channel_layout_uninit(&outputLayout) }
+        if headphones {
+            try FFmpegError.check(av_channel_layout_copy(&outputLayout, &bedLayout), "av_channel_layout_copy(resampler output)")
+        } else {
+            try FFmpegError.check(
+                av_channel_layout_copy(&outputLayout, &encoderCtx.pointee.ch_layout),
+                "av_channel_layout_copy(resampler output)"
+            )
+        }
         var newContext: OpaquePointer?
         try FFmpegError.check(
             swr_alloc_set_opts2(
                 &newContext,
-                &encoderCtx.pointee.ch_layout,
-                encoderCtx.pointee.sample_fmt,
+                &outputLayout,
+                headphones ? AV_SAMPLE_FMT_FLTP : encoderCtx.pointee.sample_fmt,
                 encoderCtx.pointee.sample_rate,
                 &frame.pointee.ch_layout,
                 frameFormat,
@@ -835,9 +922,15 @@ final class AudioBridge {
             UnsafeMutableRawPointer($0.pointee.extended_data)?
                 .assumingMemoryBound(to: UnsafePointer<UInt8>?.self)
         }
-        let produced = swr_convert(swr, convertedData, outSamples, inputPlanes, inSamples)
+        if virtualizer != nil {
+            try growBedBuffer(to: outSamples)
+        }
+        let produced = swr_convert(swr, virtualizer != nil ? bedData : convertedData, outSamples, inputPlanes, inSamples)
         try FFmpegError.check(produced, "swr_convert")
         guard produced > 0 else { return }
+        if let virtualizer, let bedData, let convertedData {
+            try virtualizer.render(bedData, into: convertedData, frames: Int(produced))
+        }
 
         try FFmpegError.check(
             av_audio_fifo_realloc(fifo, av_audio_fifo_size(fifo) + produced),
@@ -851,6 +944,21 @@ final class AudioBridge {
         )
         chunker.appended(Int(produced))
         progress.resampledSamples += Int(produced)
+    }
+
+    /// The resampler's output on a headphone bridge: the bed's planes,
+    /// FLTP, grown on demand like `convertedData`.
+    private func growBedBuffer(to samples: Int32) throws {
+        if bedCapacity >= samples, bedData != nil { return }
+        if bedData != nil {
+            av_freep(&bedData!.pointee)
+            av_freep(&bedData)
+        }
+        try FFmpegError.check(
+            av_samples_alloc_array_and_samples(&bedData, nil, bedLayout.nb_channels, samples, AV_SAMPLE_FMT_FLTP, 0),
+            "av_samples_alloc_array_and_samples(bed)"
+        )
+        bedCapacity = samples
     }
 
     private func growConvertedBuffer(to samples: Int32) throws {
