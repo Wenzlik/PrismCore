@@ -45,6 +45,15 @@ source-compatible.)
   `engine.capabilities.hasHeadphoneVirtualizer` and per-rendition
   `headphones` flag.
 
+
+### Fixed
+
+- A derived audio rendition (dialogue boost or headphone) whose `NAME` would
+  collide with another rendition in the group gets a deterministic ` 2`, ` 3`
+  … suffix, and that same name is reported by `dialogueBoostRenditions` /
+  `headphoneRenditions`, so a host matching by `NAME` finds the right one.
+  Source-track names are unchanged, duplicates included.
+
 Not measured yet: the renderer's latency and CPU on device (estimate 2–4 min
 of CPU per hour of 7.1 on an M2), and a listening test. The Atmos heights
 (7.1.4 through `HeightsBridge`), an HRTF choice and a level option are later
