@@ -8,6 +8,14 @@ source-compatible.)
 
 ## [Unreleased]
 
+## [4.0.10] — 2026-12-03
+
+Source-compatible: an opt-in headphone virtual surround rendition
+(`Options.headphoneVirtualizer`), cleanup of a crashed session's work
+directory, Dolby Vision pictures without an RPU get the last one, and a
+per-format hardware-decode check that routes unsupported formats to the
+software path.
+
 ### Added
 
 - **Headphone (binaural virtual surround) rendition, opt-in** (Aether #3946,
@@ -4419,7 +4427,8 @@ HTTP server, with:
 - **Software path** — libavcodec into `AVSampleBufferDisplayLayer` for the video
   AVPlayer cannot decode at all.
 
-[Unreleased]: https://github.com/Wenzlik/PrismCore/compare/4.0.9...HEAD
+[Unreleased]: https://github.com/Wenzlik/PrismCore/compare/4.0.10...HEAD
+[4.0.10]: https://github.com/Wenzlik/PrismCore/compare/4.0.9...4.0.10
 [4.0.9]: https://github.com/Wenzlik/PrismCore/compare/4.0.8...4.0.9
 [4.0.8]: https://github.com/Wenzlik/PrismCore/compare/4.0.7...4.0.8
 [4.0.7]: https://github.com/Wenzlik/PrismCore/compare/4.0.6...4.0.7
