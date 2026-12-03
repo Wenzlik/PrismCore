@@ -175,7 +175,13 @@ final class AudioRenditionWriter {
         self.heightsLayout = heightsLayout
         self.heightsOutput = heightsOutput
         self.rendersHeights = rendersHeights && route.mode == .bridge
-        self.bridgeTarget = route.mode == .bridge ? bridgeTarget : AudioBridge.defaultTargetCodec
+        switch route.mode {
+        case .bridge: self.bridgeTarget = bridgeTarget
+        // AAC-LC stereo: what every headphone route decodes, at a third of
+        // the bit rate an EAC3 stereo stream would ask.
+        case .headphones: self.bridgeTarget = AV_CODEC_ID_AAC
+        case .streamCopy, .boost: self.bridgeTarget = AudioBridge.defaultTargetCodec
+        }
         self.track = track
         self.ordinal = ordinal
         self.isLazy = lazy
@@ -372,6 +378,7 @@ final class AudioRenditionWriter {
             // Nil for a plain bridge; a boost rendition's bridge carries
             // the centre-favouring filter between decode and re-encode.
             dialogueBoost: route.mode.dialogueBoostLevel,
+            virtualizesForHeadphones: route.mode == .headphones,
             targetCodec: bridgeTarget,
             processing: bridgeProcessing
         )
@@ -853,7 +860,15 @@ final class AudioRenditionWriter {
             // also keeps AVFoundation from auto-selecting them for anyone who
             // hasn't asked, AUTOSELECT=YES notwithstanding — accessibility
             // renditions engage on the user's system preference.
-            characteristics: Self.characteristics(
+            // Binaural stereo is for headphones only: auto-selected, it would
+            // reach a speaker route (and AirPods with Spatial Audio, which
+            // would spatialize it a second time). The host picks it, knowing
+            // the route.
+            autoselect: route.mode != .headphones,
+            // None on a headphone rendition: it is a listening mode, not an
+            // accessibility feature, and a characteristic would let the
+            // system's accessibility preferences engage it.
+            characteristics: route.mode == .headphones ? [] : Self.characteristics(
                 isDialogueBoost: route.mode.dialogueBoostLevel != nil,
                 isAudioDescription: track.isAudioDescription
             )
@@ -874,15 +889,61 @@ final class AudioRenditionWriter {
         return DialogueBoostRendition(level: level, name: renditionName)
     }
 
+    /// This rendition's entry in the session's headphone report, or nil for
+    /// every other rendition.
+    var headphoneInfo: HeadphoneRendition? {
+        guard route.mode == .headphones else { return nil }
+        return HeadphoneRendition(streamIndex: track.streamIndex, name: renditionName)
+    }
+
     /// `NAME` is what the user picks from, so the container's own title wins;
     /// failing that the language, spelled out in the viewer's locale ("Czech",
     /// not "ces"); failing that an ordinal, which at least distinguishes the
     /// tracks from each other. A boost rendition appends its level's suffix so
-    /// the two stay tellable-apart in AVKit's own picker — and NAME must be
-    /// unique within the group anyway.
-    var renditionName: String {
+    /// the two stay tellable-apart in AVKit's own picker. A derived NAME must
+    /// also not repeat one already in the group, which a suffix alone cannot
+    /// promise (a source track may already be titled "Main (Headphones /
+    /// Virtual Surround)"), so the remuxer settles it with `makeNamesUnique`
+    /// once the whole group is known. Base tracks keep their name as is.
+    var renditionName: String { uniqueName ?? derivedName }
+
+    private var uniqueName: String?
+
+    /// Settles `NAME` for the derived renditions (boost / headphones) of one
+    /// group: a derived name that collides with any name already in the group
+    /// — a base track's, or an earlier derived one's — gets " 2", " 3", …
+    /// Without it a host picking "the rendition named X" (as the
+    /// `headphoneRenditions` / `dialogueBoostRenditions` reports invite) could
+    /// land on the source track instead. Base tracks are never renamed, even
+    /// when two share a NAME: hosts look them up by the NAME 4.0.9 gave them
+    /// (`cachedAudio(renditionName:)`), so with no derived rendition in the
+    /// group nothing changes. Case-insensitive, like the subtitles'
+    /// `withUniqueNames`: two spellings are one row in a menu.
+    static func makeNamesUnique(_ renditions: [AudioRenditionWriter]) {
+        let isDerived = { (r: AudioRenditionWriter) in
+            r.route.mode.dialogueBoostLevel != nil || r.route.mode == .headphones
+        }
+        // All base names first, so a derived rendition listed before a base
+        // track still cannot take that track's NAME.
+        var used = Set(renditions.filter { !isDerived($0) }.map { $0.derivedName.lowercased() })
+        for rendition in renditions where isDerived(rendition) {
+            let derived = rendition.derivedName
+            var name = derived
+            var ordinal = 2
+            while !used.insert(name.lowercased()).inserted {
+                name = "\(derived) \(ordinal)"
+                ordinal += 1
+            }
+            rendition.uniqueName = name
+        }
+    }
+
+    private var derivedName: String {
         if let level = route.mode.dialogueBoostLevel {
             return "\(baseRenditionName) (\(level.renditionNameSuffix))"
+        }
+        if route.mode == .headphones {
+            return "\(baseRenditionName) (\(HeadphoneRendition.nameSuffix))"
         }
         return baseRenditionName
     }
@@ -908,6 +969,10 @@ final class AudioRenditionWriter {
                 forCodecName: track.codecName,
                 profileName: track.profileName
             )
+        case .headphones:
+            // Fixed by construction (`AudioBridge` refuses anything but AAC
+            // stereo for it), so the master can say it before any encoder ran.
+            return MasterPlaylistBuilder.audioCodecString(forCodecName: "aac")
         case .bridge, .boost:
             if rendersHeights {
                 // Apple's HLS authoring spec names no PCM format; `ipcm` is the sample entry's code.
@@ -931,6 +996,8 @@ final class AudioRenditionWriter {
         switch route.mode {
         case .streamCopy:
             return 0
+        case .headphones:
+            return 2 * 128_000   // `AudioBridge`'s lossy rate, two channels
         case .bridge, .boost:
             if rendersHeights {
                 // LPCM at 24 bits; APAC at the 256 kbps per channel `HeightsBridge` asks for.
@@ -954,6 +1021,8 @@ final class AudioRenditionWriter {
         switch route.mode {
         case .streamCopy:
             return track.channelCount > 0 ? track.channelCount : nil
+        case .headphones:
+            return 2
         case .bridge, .boost:
             return bridge?.outputChannelCount ?? negotiatedChannelCount
         }
@@ -971,7 +1040,7 @@ final class AudioRenditionWriter {
         switch route.mode {
         case .streamCopy:
             return track.isObjectAudio && track.codecName == "eac3"
-        case .bridge, .boost:
+        case .bridge, .boost, .headphones:
             return false
         }
     }
