@@ -24,9 +24,13 @@ source-compatible.)
   4:2:0 H.264 and HEVC Main/Main 10 are never queried. Anything unclassifiable
   — no or Annex-B extradata, a temporary VideoToolbox refusal, iOS 16 (no
   require-hardware key) — keeps the native path as before. The verdict is
-  reported as `VideoTrackInfo.hardwareDecode`. Unit-tested with an injected
-  device answer; not yet verified on a device with real Hi10P/Rext/AV1 High
-  media.
+  reported as `VideoTrackInfo.hardwareDecode`. A damaged record (an `hvcC` or
+  `avcC` cut short or without an SPS, a reserved AV1 profile) is unclassified
+  too, so it can neither take nor plant a cached refusal for the real format.
+  Unit-tested with an injected device answer (the cache uses `NSLock`, so the
+  pure tests build without `os`); the real-device query is opt-in
+  (`PRISMCORE_HW_DECODE=1`). Not yet verified on a device with real
+  Hi10P/Rext/AV1 High media.
 
 ## [4.0.9] — 2026-11-25
 

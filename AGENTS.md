@@ -423,6 +423,8 @@ runs shorter. It does not replace them.
   - `PRISMCORE_HDR10PLUS_MEDIA` — the HDR10+ scout on a real encode (the
     fixtures' SEI is script-injected; see `generate_hdr10plus.sh`)
   - `PRISMCORE_BENCH` — startup cost
+  - `PRISMCORE_HW_DECODE=1` — the real hardware-decode query (iOS 17+; the
+    routing rules are pinned on an injected device answer)
   - `PRISMCORE_TRUEHD_VECTORS` — real Atmos through a whole heights session
     (the truehd crate's test streams in Cargo's checkout, not redistributable
     here); `TRUEHD_OBJECTS_VECTORS` is the same for `cargo test`
