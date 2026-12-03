@@ -9,31 +9,42 @@ import os
 /// common way a session ends. The sweeper cleans those up on a later run; this
 /// lease is what tells it a directory is NOT abandoned.
 ///
-/// Two independent signals, because either alone has a hole:
+/// Two signals, because either alone has a hole:
 /// - an exclusive `flock` on `.live` inside the directory, held for the
 ///   session's life. It is tied to the open file description, so the kernel
 ///   drops it the instant the process dies — no stale-pid guessing — and it
 ///   is visible across processes sharing tmp (an app and its extension);
 /// - the directory's name in a process-wide registry, which still protects
-///   the directory if the marker could not be created or was deleted.
+///   the directory if something deletes the marker from under the session.
+///
+/// The marker is not optional: creating it throws rather than degrading to
+/// the registry alone. The registry is invisible to another process, whose
+/// sweep would treat a markerless directory idle for an hour (a long pause)
+/// as abandoned and delete a session that is still playing.
 final class SessionDirectoryLease: Sendable {
     private let name: String
-    /// `nil` once released; `-1` while held without a marker.
+    /// `nil` once released.
     private let descriptor: OSAllocatedUnfairLock<Int32?>
 
-    init(directory: URL) {
+    init(directory: URL) throws {
+        let marker = directory.appendingPathComponent(SessionDirectorySweeper.markerName).path
+        // Acquired before any stored property is set, so a throw here leaves
+        // nothing behind: no registry entry, no descriptor, no `deinit`.
+        let fd = open(marker, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw Self.posixError() }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            let error = Self.posixError()
+            close(fd)
+            throw error
+        }
         let name = directory.lastPathComponent
         self.name = name
-        SessionDirectorySweeper.liveDirectories.withLock { _ = $0.insert(name) }
-        let marker = directory.appendingPathComponent(SessionDirectorySweeper.markerName).path
-        var fd = open(marker, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        if fd >= 0, flock(fd, LOCK_EX | LOCK_NB) != 0 {
-            // Cannot happen for a fresh UUID directory; if it somehow does,
-            // the registry entry is the protection that is left.
-            close(fd)
-            fd = -1
-        }
         descriptor = OSAllocatedUnfairLock(initialState: Optional(fd))
+        SessionDirectorySweeper.liveDirectories.withLock { _ = $0.insert(name) }
+    }
+
+    private static func posixError() -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
 
     /// Idempotent. Called by `stop()`; `deinit` covers the session that is
@@ -45,7 +56,7 @@ final class SessionDirectoryLease: Sendable {
             return fd
         }
         guard let held else { return }
-        if held >= 0 { close(held) }
+        close(held)
         SessionDirectorySweeper.liveDirectories.withLock { _ = $0.remove(name) }
     }
 

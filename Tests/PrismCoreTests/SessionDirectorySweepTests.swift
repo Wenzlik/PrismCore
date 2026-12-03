@@ -107,7 +107,7 @@ import os
     @Test func keepsALiveSessionsDirectoryEvenWithoutItsMarker() throws {
         defer { cleanUp() }
         let directory = try sessionDirectory(modified: old, marker: false)
-        let lease = SessionDirectoryLease(directory: directory)
+        let lease = try SessionDirectoryLease(directory: directory)
         try fileManager.removeItem(at: directory.appendingPathComponent(SessionDirectorySweeper.markerName))
         try fileManager.setAttributes([.modificationDate: old], ofItemAtPath: directory.path)
 
@@ -118,10 +118,27 @@ import os
         #expect(sweeper().sweep() == [directory.lastPathComponent])
     }
 
+    /// A lease that cannot take its marker must fail, not hand back a
+    /// registry-only guard: another process's sweep cannot see this
+    /// process's registry and would delete the directory under a live session.
+    @Test func aLeaseThatCannotLockItsMarkerFails() throws {
+        defer { cleanUp() }
+        let directory = try sessionDirectory(modified: old, marker: false)
+        // A directory where the marker belongs: `open(O_RDWR)` refuses it.
+        try fileManager.createDirectory(
+            at: directory.appendingPathComponent(SessionDirectorySweeper.markerName),
+            withIntermediateDirectories: false
+        )
+
+        #expect(throws: POSIXError.self) { try SessionDirectoryLease(directory: directory) }
+        let name = directory.lastPathComponent
+        #expect(!SessionDirectorySweeper.liveDirectories.withLock { $0.contains(name) })
+    }
+
     @Test func aLeaseHoldsTheMarkerUntilReleased() throws {
         defer { cleanUp() }
         let directory = try sessionDirectory(modified: old, marker: false)
-        let lease = SessionDirectoryLease(directory: directory)
+        let lease = try SessionDirectoryLease(directory: directory)
         let marker = directory.appendingPathComponent(SessionDirectorySweeper.markerName).path
         let probe = open(marker, O_RDONLY)
         try #require(probe >= 0)

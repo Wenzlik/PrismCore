@@ -1004,7 +1004,15 @@ public actor PrismCoreSession {
             .appendingPathComponent("PrismCore-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         self.workDirectory = directory
-        self.directoryLease = SessionDirectoryLease(directory: directory)
+        // A session without its marker would be deletable by another
+        // process's sweep while still playing, so it must not start at all —
+        // and the directory it never got to use goes with it.
+        do {
+            self.directoryLease = try SessionDirectoryLease(directory: directory)
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
         // `stop()` is the only cleanup a session gets, and a killed or crashed
         // process never reaches it; the next session is where its directory
         // is reclaimed. Throttled, and off this thread.
