@@ -68,6 +68,10 @@ public enum MasterPlaylistBuilder {
         /// `AVMediaSelectionOption.hasMediaCharacteristic(_:)` — instead of
         /// matching display names.
         public var characteristics: [String]
+        /// `AUTOSELECT`. `true` for every rendition but a headphone one — see
+        /// `mediaLine` for why the rest need it, and
+        /// `HeadphoneRendition` for why that one must not have it.
+        public var autoselect: Bool
 
         public init(
             groupID: String = "aud",
@@ -77,8 +81,10 @@ public enum MasterPlaylistBuilder {
             channels: String? = nil,
             uri: String? = nil,
             isDefault: Bool = true,
+            autoselect: Bool = true,
             characteristics: [String] = []
         ) {
+            self.autoselect = autoselect
             self.groupID = groupID
             self.name = name
             self.language = language
@@ -283,8 +289,10 @@ public enum MasterPlaylistBuilder {
         // AVFoundation honour the user's system audio-language preference (and
         // `AVPlayerItem.select(_:in:)` with a language criterion) instead of
         // locking playback to whichever track the container listed first.
-        // NO would make the alternates dead weight in the selection group.
-        attributes.append("AUTOSELECT=YES")
+        // NO would make the alternates dead weight in the selection group —
+        // which is exactly what a headphone rendition must be: the language
+        // match would otherwise pick binaural stereo for a speaker route.
+        attributes.append("AUTOSELECT=\(audio.autoselect ? "YES" : "NO")")
         if !audio.characteristics.isEmpty {
             attributes.append("CHARACTERISTICS=\(quoted(audio.characteristics.joined(separator: ",")))")
         }

@@ -184,6 +184,11 @@ final class HLSRemuxer: @unchecked Sendable {
         /// `MTAudioProcessingTap`) on an HLS item, which is what this engine
         /// serves, so the only place dialogue can be lifted is before the mux.
         case boost(DialogueBoostLevel)
+        /// Decoded, rendered binaurally by `HeadphoneVirtualizer`, re-encoded
+        /// to AAC stereo — an EXTRA rendition like `.boost`, for the same
+        /// reason: the host cannot process an HLS item's audio, so a virtual
+        /// surround for headphones has to be made before the mux.
+        case headphones
 
         var dialogueBoostLevel: DialogueBoostLevel? {
             if case .boost(let level) = self { return level }
@@ -334,6 +339,10 @@ final class HLSRemuxer: @unchecked Sendable {
     /// the renditions shape can carry them — a boost lives in the master's
     /// audio group, and the muxed shape has no master.
     private let dialogueBoost: [DialogueBoostLevel]
+    /// Derive a binaural headphone rendition from the DEFAULT audio track —
+    /// same shape rules as `dialogueBoost` (renditions shape only, lazy in
+    /// the planned shape, omitted in the sequential one).
+    private let headphoneVirtualizer: Bool
     /// The host's language hints, verbatim as it passed them. They steer which
     /// rendition is DEFAULT and nothing else — no track is dropped, no decode
     /// or bridge decision changes, and every track is still offered.
@@ -602,6 +611,14 @@ final class HLSRemuxer: @unchecked Sendable {
         dialogueBoostLock.withLock { storedDialogueBoostRenditions }
     }
 
+    /// The headphone renditions the served master actually declares. Same
+    /// lifecycle and lock discipline as `dialogueBoostRenditions`.
+    private var storedHeadphoneRenditions: [HeadphoneRendition] = []
+
+    var headphoneRenditions: [HeadphoneRendition] {
+        dialogueBoostLock.withLock { storedHeadphoneRenditions }
+    }
+
     /// When each audio rendition is produced (or that it was left out),
     /// recorded in master order once the master is decided. Same lifecycle
     /// and lock discipline as `dialogueBoostRenditions`.
@@ -700,10 +717,13 @@ final class HLSRemuxer: @unchecked Sendable {
     /// Suspensions and resumptions of each rendition that can be suspended,
     /// keyed like `AudioRenditionProduction` (stream, boost level), for the
     /// diagnostic report.
-    var audioRenditionSuspensions: [(streamIndex: Int, dialogueBoost: DialogueBoostLevel?, suspended: Int, resumed: Int)] {
+    var audioRenditionSuspensions: [
+        (streamIndex: Int, dialogueBoost: DialogueBoostLevel?, headphones: Bool, suspended: Int, resumed: Int)
+    ] {
         renditionsLock.withLock { storedRenditionsByDirectory.values.filter(\.isSuspendable) }.map {
             let counts = $0.suspensionCounts
-            return (Int($0.route.index), $0.route.mode.dialogueBoostLevel, counts.suspended, counts.resumed)
+            return (Int($0.route.index), $0.route.mode.dialogueBoostLevel, $0.route.mode == .headphones,
+                    counts.suspended, counts.resumed)
         }
     }
 
@@ -737,6 +757,7 @@ final class HLSRemuxer: @unchecked Sendable {
         sequentialPlaylist: PrismCoreSession.SequentialPlaylist = .event,
         forceMuxed: Bool = false,
         dialogueBoost: [DialogueBoostLevel] = [],
+        headphoneVirtualizer: Bool = false,
         preferredAudioLanguage: String? = nil,
         preferredSubtitleLanguage: String? = nil,
         preferredAudioStreamIndex: Int? = nil,
@@ -781,6 +802,7 @@ final class HLSRemuxer: @unchecked Sendable {
         self.sequentialPlaylist = sequentialPlaylist
         self.forceMuxed = forceMuxed
         self.dialogueBoost = dialogueBoost
+        self.headphoneVirtualizer = headphoneVirtualizer
         self.preferredAudioLanguage = preferredAudioLanguage
         self.preferredSubtitleLanguage = preferredSubtitleLanguage
         self.preferredAudioStreamIndex = preferredAudioStreamIndex
@@ -1512,7 +1534,8 @@ final class HLSRemuxer: @unchecked Sendable {
                     streamIndex: Int(route.index),
                     dialogueBoost: route.mode.dialogueBoostLevel,
                     encodes: route.mode != .streamCopy,
-                    production: production
+                    production: production,
+                    headphones: route.mode == .headphones
                 ))
             }
             for (ordinal, route) in routes.enumerated() {
@@ -1600,7 +1623,17 @@ final class HLSRemuxer: @unchecked Sendable {
                     AudioBridge.canDecodeForBoost(codecID: $0) && DialogueBoostFilter.isAvailable
                 } ?? false
             )
-            for (offset, route) in boostRoutes.enumerated() {
+            // The headphone rendition: the same derived-extra shape, from the
+            // same DEFAULT track, after the boost levels.
+            let headphoneRoutes = Self.headphoneRoutes(
+                requested: headphoneVirtualizer,
+                base: renditions.first?.route,
+                trackChannelCount: renditions.first.map { $0.track.channelCount } ?? 0,
+                decodable: defaultCodecID.map(AudioBridge.canDecodeForHeadphones(codecID:)) ?? false,
+                // Read only when asked for: it instantiates the mixer once.
+                mixerAvailable: headphoneVirtualizer && HeadphoneVirtualizer.isAvailable
+            )
+            for (offset, route) in (boostRoutes + headphoneRoutes).enumerated() {
                 guard let track = byIndex[Int(route.index)] else { continue }
                 // Lazy in the planned shape: declared now, produced from the
                 // first fetch under its directory, which re-anchors production
@@ -1674,6 +1707,9 @@ final class HLSRemuxer: @unchecked Sendable {
                 // the master the moment it appears, and a lazy rendition it
                 // did not know about would hold the gate for an init that is
                 // not coming until someone arms it.
+                // Names settled first: the master, the reports and the
+                // name → directory map below must all read the same NAME.
+                AudioRenditionWriter.makeNamesUnique(renditions)
                 renditionsLock.withLock {
                     storedRenditionsByDirectory = Dictionary(
                         uniqueKeysWithValues: renditions.map { ($0.directoryName, $0) }
@@ -1761,7 +1797,11 @@ final class HLSRemuxer: @unchecked Sendable {
                 // level that couldn't be built must not be promised to the
                 // host, whose UI builds rows from this list.
                 let boostInfos = renditions.compactMap(\.dialogueBoostInfo)
-                dialogueBoostLock.withLock { storedDialogueBoostRenditions = boostInfos }
+                let headphoneInfos = renditions.compactMap(\.headphoneInfo)
+                dialogueBoostLock.withLock {
+                    storedDialogueBoostRenditions = boostInfos
+                    storedHeadphoneRenditions = headphoneInfos
+                }
             }
 
         case .muxed(let audio):
@@ -3055,6 +3095,31 @@ final class HLSRemuxer: @unchecked Sendable {
             guard seen.insert(level).inserted else { return nil }
             return AudioRoute(index: base.index, mode: .boost(level))
         }
+    }
+
+    /// Whether to derive the headphone rendition, given what the session
+    /// asked for and what this system and source can deliver. Pure, like
+    /// `dialogueBoostRoutes`, whose rules it shares:
+    ///
+    /// - From the DEFAULT rendition's track only (`base`), for the cost.
+    /// - Six or eight channels — the 5.1 and 7.1 beds `HeadphoneVirtualizer`
+    ///   places. Stereo and mono have nothing to place (a "virtual surround"
+    ///   of them would be the source with an HRTF's colour on it); other
+    ///   widths need a fold this phase does not guess. The layout itself is
+    ///   checked again at bridge setup, where the real `AVChannelLayout`
+    ///   exists, and a 6-channel non-5.1 skips the rendition there.
+    /// - `decodable`: a decoder for the track, the AAC encoder.
+    /// - `mixerAvailable`: `HeadphoneVirtualizer.isAvailable` — injectable,
+    ///   because where the mixer is missing the master must not promise it.
+    static func headphoneRoutes(
+        requested: Bool,
+        base: AudioRoute?,
+        trackChannelCount: Int,
+        decodable: Bool,
+        mixerAvailable: Bool
+    ) -> [AudioRoute] {
+        guard requested, let base, decodable, mixerAvailable, [6, 8].contains(trackChannelCount) else { return [] }
+        return [AudioRoute(index: base.index, mode: .headphones)]
     }
 
     /// Decide which single audio stream to carry, and how — the muxed shape's

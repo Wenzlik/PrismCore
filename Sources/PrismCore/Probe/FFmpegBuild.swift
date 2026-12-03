@@ -28,8 +28,8 @@ import Libswscale
 /// missing" is unreproducible without knowing which build was asked; the same
 /// report with `summary` attached usually needs no round trip at all.
 ///
-/// Nothing here reads media or opens anything — it is four `*_version()` calls
-/// and a string, cheap enough for a host to log at launch and to put behind a
+/// Nothing here reads media or opens anything — it is a handful of `*_version()`
+/// and codec-lookup calls and a string, cheap enough for a host to log at launch and to put behind a
 /// diagnostics screen:
 ///
 /// ```swift
@@ -208,6 +208,11 @@ public enum FFmpegBuild {
         /// encoder *and* libavfilter's `pan`. A separate answer from
         /// `hasEAC3Encoder` because the filter can be missing on its own.
         public let hasDialogueBoost: Bool
+        /// Whether the headphone (binaural) rendition can be produced: the
+        /// system's `AUSpatialMixer` builds and initializes, and the build has
+        /// the `aac` encoder. Mostly an OS answer, kept here next to the boost
+        /// so one report line says which derived renditions a device can make.
+        public let hasHeadphoneVirtualizer: Bool
         /// The GPU deinterlacer's filter name, or `nil` in a build without it
         /// — `yadif_videotoolbox` needs Metal, which is a separate Xcode
         /// component and easy to build without. Its absence is not a failure
@@ -231,6 +236,7 @@ public enum FFmpegBuild {
                 .map { String(cString: $0.pointee.name) },
             isAV1HardwareSupported: HardwareDecodeSupport.isAV1Supported,
             hasDialogueBoost: PrismCoreSession.isDialogueBoostAvailable,
+            hasHeadphoneVirtualizer: PrismCoreSession.isHeadphoneVirtualizerAvailable,
             gpuDeinterlacer: SoftwareVideoDecoder.gpuDeinterlaceName,
             skipsMatroskaAttachments: SourceOpenTuning.matroskaSkipsAttachments
         )
@@ -250,6 +256,7 @@ public enum FFmpegBuild {
                 + " (hardware: \(capabilities.isAV1HardwareSupported ? "yes" : "no"))"
         )
         lines.append("  dialogue boost: \(capabilities.hasDialogueBoost ? "yes" : "no")")
+        lines.append("  headphone virtualizer: \(capabilities.hasHeadphoneVirtualizer ? "yes" : "no")")
         lines.append("  gpu deinterlacer: \(capabilities.gpuDeinterlacer ?? "none — CPU route")")
         lines.append("  mkv attachment skip: \(capabilities.skipsMatroskaAttachments ? "yes" : "no — attachments always read")")
         if !isABIMatched {
