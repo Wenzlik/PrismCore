@@ -1886,6 +1886,7 @@ public actor PrismCoreSession {
                           droppedEnhancementLayerNALs: $0.droppedEnhancementLayerNALs,
                           staleUnconvertedPackets: $0.staleUnconvertedPackets, isClean: $0.isClean)
                 },
+                dolbyVisionCarriedRPUs: remuxer.dolbyVisionCarriedRPUs,
                 retention: .init(budgetBytes: options.segmentCacheBytes,
                                  evictedSegments: remuxer.residentSegments.evictedCount,
                                  evictedAheadOfReadFront: demand.evictionsAheadOfReadFrontCount,

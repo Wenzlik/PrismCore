@@ -46,6 +46,7 @@ package enum FuzzTargets {
         "truehd-major-sync": { @Sendable in trueHDMajorSync($0) },
         "flac-streaminfo": { @Sendable in flacStreamInfo($0) },
         "dovi-rpu-peak-align": { @Sendable in doviRPUPeakAlign($0) },
+        "dovi-rpu-carry": { @Sendable in doviRPUCarry($0) },
     ]
 
     // MARK: - Targets
@@ -250,6 +251,94 @@ package enum FuzzTargets {
         let crc = DolbyVisionRPUPeakAligner.crc32(rpu[1..<crcAt])
         for i in 0..<4 { rpu[crcAt + i] = UInt8(truncatingIfNeeded: crc >> (24 - 8 * i)) }
         return Array(nal[0..<2]) + DolbyVisionRPUPeakAligner.escape(rpu)
+    }
+
+    /// The Dolby Vision RPU carry (`DolbyVisionRPUCarryForward`): its own
+    /// Annex-B walk and the length-prefixed one, run as the stateful sequence
+    /// the remuxer drives — remember an RPU, process an arbitrary packet, then
+    /// carry into a known RPU-less slice, then `reset()`.
+    ///
+    /// The carry rewrites the packet the decoder gets, so the wrong answers
+    /// are the ones that matter: a payload byte it changed, an appended RPU
+    /// that is not framed as one or does not read back as the output's last
+    /// RPU, and state the packet had no business moving — a carried or
+    /// unframable packet leaves the remembered RPU in force, only a packet
+    /// holding an RPU replaces it (with a unit of its own), and `reset()`
+    /// forgets it.
+    package static func doviRPUCarry(_ bytes: [UInt8]) {
+        for framing in [HEVCNALUnits.Framing.annexB, .lengthPrefixed(4)] {
+            /// The RPU `output` appended to `packet`, its framing checked.
+            func appended(to packet: [UInt8], in output: [UInt8]) -> [UInt8] {
+                let prefixSize: Int
+                switch framing {
+                case .annexB: prefixSize = 4
+                case .lengthPrefixed(let size): prefixSize = size
+                }
+                guard output.count > packet.count + prefixSize, output.starts(with: packet) else {
+                    fatalError("the carry changed the packet it appended to (\(framing))")
+                }
+                let rpu = Array(output[(packet.count + prefixSize)...])
+                guard doviCarryFramed(rpu, framing) == Array(output[packet.count...]) else {
+                    fatalError("the appended RPU is not framed (\(framing))")
+                }
+                return rpu
+            }
+            let probe = doviCarryFramed(doviCarrySlice, framing)
+            guard let carry = DolbyVisionRPUCarryForward(framing: framing),
+                  carry.process(packet: probe + doviCarryFramed(doviCarryPrimer, framing)) == nil
+            else { fatalError("the carry did not take the primer RPU (\(framing))") }
+
+            let output = carry.process(packet: bytes)
+            guard carry.carriedRPUs == (output == nil ? 0 : 1) else {
+                fatalError("carriedRPUs does not count what went out (\(framing))")
+            }
+            if let output {
+                guard appended(to: bytes, in: output) == doviCarryPrimer else {
+                    fatalError("carried an RPU it was never given (\(framing))")
+                }
+                // The output must frame again with the carried RPU last, or
+                // the decoder gets a spliced bitstream instead of metadata.
+                guard let reader = DolbyVisionRPUCarryForward(framing: framing),
+                      reader.process(packet: output) == nil,
+                      let again = reader.process(packet: probe),
+                      appended(to: probe, in: again) == doviCarryPrimer
+                else { fatalError("the carried output does not read back with its RPU last (\(framing))") }
+            }
+
+            if let next = carry.process(packet: probe) {
+                let rpu = appended(to: probe, in: next)
+                if rpu != doviCarryPrimer {
+                    guard output == nil, rpu.count >= 2, (rpu[0] >> 1) & 0x3F == 62,
+                          rpu.count <= bytes.count,
+                          (0...(bytes.count - rpu.count)).contains(where: {
+                              bytes[$0..<($0 + rpu.count)].elementsEqual(rpu)
+                          })
+                    else { fatalError("the remembered RPU was replaced by one the packet did not hold (\(framing))") }
+                }
+            } else if output != nil {
+                fatalError("a carried packet ended the carry (\(framing))")
+            }
+
+            carry.reset()
+            guard carry.process(packet: probe) == nil else { fatalError("reset() left an RPU in force (\(framing))") }
+        }
+    }
+
+    /// The carry target's RPU in force (an `unspec62` NAL) and the RPU-less
+    /// trailing slice it is carried into — fixed, so a mutated packet is the
+    /// only thing that varies.
+    static let doviCarryPrimer: [UInt8] = [0x7C, 0x01, 0x19, 0x08, 0xAA, 0x80]
+    static let doviCarrySlice: [UInt8] = [0x02, 0x01, 0xD0, 0x55]
+
+    /// `unit` framed for `framing`: a four-byte start code, or a big-endian
+    /// length.
+    static func doviCarryFramed(_ unit: [UInt8], _ framing: HEVCNALUnits.Framing) -> [UInt8] {
+        switch framing {
+        case .annexB:
+            return [0x00, 0x00, 0x00, 0x01] + unit
+        case .lengthPrefixed(let size):
+            return (0..<size).map { UInt8(truncatingIfNeeded: unit.count >> (8 * (size - 1 - $0))) } + unit
+        }
     }
 
     /// The JOC walk over an arbitrary packet. The walk is best-effort by

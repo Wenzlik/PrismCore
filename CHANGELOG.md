@@ -71,6 +71,27 @@ phases.
   older than an hour whose marker no running process holds is removed. At most once per ten minutes per process, and
   only one process at a time (`PrismCore-sweep.lock`).
 
+- **Dolby Vision pictures without an RPU get the previous one.** Some UHD
+  Blu-ray remuxes carry the RPU (NAL type 62) on only part of their access
+  units, and Apple's Dolby Vision decoder drops an access unit without one —
+  together with every picture referencing it — so a native session decoded
+  about one frame per second. Wherever the served sample entry carries the
+  Dolby Vision record (8.1, 8.4, Profile 5, a converted Profile 7), an access
+  unit with no RPU now goes out with the last RPU written, exactly as it went
+  out (after conversion; never re-converted or re-aligned), appended as the
+  last NAL (`DolbyVisionRPUCarryForward`) — length-prefixed (MP4, Matroska)
+  and Annex-B (MPEG-TS, which has no `hvcC`) alike. Nothing is carried before the first
+  RPU; a re-anchor (and the re-open recovery through it) forgets it, an IRAP
+  picture without an RPU ends the carry so metadata never crosses a cut, and
+  a Profile 7 packet the converter could not rewrite ends it too. The count is
+  `runtime.dolbyVisionCarriedRPUs` in the diagnostic report, published at the
+  tail cut too, so the last fragment counts and a clip shorter than one
+  segment does not report `nil` (the Profile 7 conversion stats now get the
+  same tail update). The carry's Annex-B walk refuses a packet ending in a
+  bare start code (an RPU behind it would read back as an empty NAL), and
+  the carry has its own fuzz target, `dovi-rpu-carry`. Synthetic tests only;
+  no device run yet.
+
 ## [4.0.9] — 2026-11-25
 
 Source-compatible: retention anchored on the player's read front, per-path

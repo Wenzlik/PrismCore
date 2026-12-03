@@ -181,5 +181,27 @@ struct FuzzSmokeTests {
         #expect(FuzzTargets.repairingRPUCRC(mutated).flatMap {
             Aligner.rewrite($0, reported: reported, target: target)
         } != nil, "a CRC-repaired mutation never reaches the rewrite")
+
+        // The RPU-carry seeds must reach the append in their own carriage —
+        // the packet untouched, the primer framed behind it — and the
+        // RPU-bearing one must replace the remembered RPU, or mutations never
+        // exercise the append, its framing or the state it keeps.
+        for (seed, framing) in [
+            (FuzzSeeds.doviCarryAnnexB, HEVCNALUnits.Framing.annexB),
+            (FuzzSeeds.doviCarryLengthPrefixed, .lengthPrefixed(4)),
+        ] {
+            let carry = try #require(DolbyVisionRPUCarryForward(framing: framing))
+            let primer = FuzzTargets.doviCarryFramed(FuzzTargets.doviCarryPrimer, framing)
+            #expect(carry.process(packet: FuzzTargets.doviCarryFramed(FuzzTargets.doviCarrySlice, framing) + primer) == nil)
+            #expect(carry.process(packet: seed) == seed + primer, "the carry seed never got the RPU (\(framing))")
+        }
+        let replacing = try #require(DolbyVisionRPUCarryForward(framing: .annexB))
+        let probe = FuzzTargets.doviCarryFramed(FuzzTargets.doviCarrySlice, .annexB)
+        _ = replacing.process(packet: probe + FuzzTargets.doviCarryFramed(FuzzTargets.doviCarryPrimer, .annexB))
+        #expect(replacing.process(packet: FuzzSeeds.doviCarryAnnexBWithRPU) == nil)
+        #expect(
+            replacing.process(packet: probe) == probe + [0x00, 0x00, 0x00, 0x01, 0x7C, 0x01, 0x22, 0x33, 0x80],
+            "the RPU-bearing carry seed did not replace the remembered RPU"
+        )
     }
 }
