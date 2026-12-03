@@ -319,6 +319,11 @@ public struct SessionDiagnosticReport: Sendable, Equatable, Codable {
         /// track's "not preserved" shows in a field log.
         public var audioTracks: [AudioTrack]? = nil
         public var dolbyVisionConversion: DolbyVisionConversion?
+        /// Dolby Vision access units that arrived without an RPU and went out
+        /// with the previous one (`DolbyVisionRPUCarryForward`). `nil` when
+        /// the session does not decode as Dolby Vision, or a report older
+        /// than this field.
+        public var dolbyVisionCarriedRPUs: Int? = nil
         public var retention: Retention
         /// The remux's terminal error, classified, once it died.
         public var remuxFailure: Failure?

@@ -504,6 +504,13 @@ final class HLSRemuxer: @unchecked Sendable {
         }
     }
     private var storedConversionStats: DolbyVisionConversionStats?
+    /// `DolbyVisionRPUCarryForward.carriedRPUs`, under the same lock; `nil`
+    /// for a session that does not carry (no Dolby Vision decode).
+    private var storedCarriedRPUs: Int?
+
+    var dolbyVisionCarriedRPUs: Int? {
+        conversionStatsLock.withLock { storedCarriedRPUs }
+    }
 
     var dolbyVisionConversionStats: DolbyVisionConversionStats? {
         conversionStatsLock.withLock { storedConversionStats }
@@ -1229,6 +1236,12 @@ final class HLSRemuxer: @unchecked Sendable {
             source: sourceDolbyVision,
             presentsBaseLayer: presentsBaseLayer,
             colorTransferName: videoTrack.colorTransferName
+        )
+        let dolbyVisionCarryForward = DolbyVisionRPUCarryForward.forSession(
+            declared: outputDolbyVision,
+            stripsRecord: stripsDolbyVisionRecord,
+            isHEVC: videoTrack.hevcConfiguration != nil,
+            lengthSize: videoTrack.nalUnitLengthSize
         )
 
         // What the panel should be asked for before AVPlayer loads any of
@@ -2206,6 +2219,9 @@ final class HLSRemuxer: @unchecked Sendable {
             // log "Dolby Vision engaged" can read it as soon as playback starts,
             // and a session that is cancelled halfway still leaves a real count.
             if let dolbyVisionConverter { recordConversionStats(dolbyVisionConverter) }
+            if let dolbyVisionCarryForward {
+                conversionStatsLock.withLock { storedCarriedRPUs = dolbyVisionCarryForward.carriedRPUs }
+            }
         }
 
         /// Demand-driven jump: abandon the in-flight fragment, seek the
@@ -2338,6 +2354,8 @@ final class HLSRemuxer: @unchecked Sendable {
                 }
             }
             subtitles.reanchor(segmentIndex: anchor, startSeconds: Double(target) * tickSeconds)
+            // The next access unit is no successor of the last one written.
+            dolbyVisionCarryForward?.reset()
             segmentIndex = anchor
             segmentStartPTS = nil
             nextBoundaryPTS = plannedBoundary(after: anchor)
@@ -2638,6 +2656,7 @@ final class HLSRemuxer: @unchecked Sendable {
                             )
                         }
                     }
+                    var leftUnconverted = false
                     // P7 → 8.1: rewrite the RPUs and drop the enhancement layer
                     // before the bits reach the muxer. Returns nil for a packet
                     // that needed neither, which is every packet of every other
@@ -2648,8 +2667,27 @@ final class HLSRemuxer: @unchecked Sendable {
                         // packet is written ONCE into a fresh av_malloc'd buffer
                         // that replaces the packet's — no `[UInt8]` copy in, no
                         // grow + memcpy out.
+                        let staleBefore = dolbyVisionConverter.staleUnconvertedPackets
                         try Self.rewritePayload(of: packet) { source, allocate in
                             dolbyVisionConverter.convert(packet: source, into: allocate)
+                        }
+                        leftUnconverted = dolbyVisionConverter.staleUnconvertedPackets != staleBefore
+                    }
+                    // After the conversion, so what is remembered and carried
+                    // is the RPU exactly as it went out. A packet the converter
+                    // could not rewrite still holds its Profile 7 RPU:
+                    // remembering that one would carry it into later frames of
+                    // a stream declared 8.1, so it ends the carry instead.
+                    if leftUnconverted {
+                        dolbyVisionCarryForward?.reset()
+                    } else if let dolbyVisionCarryForward, packet.pointee.data != nil,
+                              packet.pointee.size > 0 {
+                        let carriedBefore = dolbyVisionCarryForward.carriedRPUs
+                        try Self.rewritePayload(of: packet) { source, allocate in
+                            dolbyVisionCarryForward.process(packet: source, into: allocate)
+                        }
+                        if carriedBefore == 0, dolbyVisionCarryForward.carriedRPUs > 0 {
+                            PrismCoreLog.notice("video: Dolby Vision access unit without an RPU; carrying the previous RPU forward")
                         }
                     }
                     if needsParameterSetHarvest, harvestedParameterSets[33] == nil,
