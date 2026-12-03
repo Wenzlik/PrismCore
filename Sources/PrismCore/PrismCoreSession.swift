@@ -311,6 +311,10 @@ public actor PrismCoreSession {
         /// successor is the same title.
         public private(set) var keyframeIndexCacheIdentity: SourceCacheIdentity?
         public var dialogueBoost: [DialogueBoostLevel]
+        /// Derive a binaural "virtual surround" rendition for headphones from
+        /// the default track (5.1 / 7.1 only). Off by default. See the
+        /// `headphoneVirtualizer` doc on the initializer.
+        public var headphoneVirtualizer: Bool = false
         /// Which audio rendition is marked DEFAULT, and which track dialogue
         /// boost derives from. No match leaves the source's own order standing.
         public var preferredAudioLanguage: String?
@@ -573,6 +577,25 @@ public actor PrismCoreSession {
         AudioBridge.isEncoderAvailable && DialogueBoostFilter.isAvailable
     }
 
+    /// Whether this system can produce the headphone rendition at all:
+    /// `AUSpatialMixer` builds and initializes here, and the build has the
+    /// AAC encoder. A per-source answer (is the default track 5.1 or 7.1,
+    /// did the rendition land) is `headphoneRenditions` after `start()`.
+    public static var isHeadphoneVirtualizerAvailable: Bool {
+        HeadphoneVirtualizer.isAvailable && AudioBridge.hasAACEncoder
+    }
+
+    /// The headphone renditions the served master actually declares — the
+    /// exact `NAME` (the matching `AVMediaSelectionOption.displayName`) and
+    /// the source stream it renders. Populated once the master is written
+    /// (any time after `start()` returns); empty when it was not requested,
+    /// the system cannot render it, the default track is not 5.1 or 7.1, or
+    /// the session has no master / no plan. It carries no characteristic,
+    /// so this list is how a host finds it.
+    public var headphoneRenditions: [HeadphoneRendition] {
+        remuxer.headphoneRenditions
+    }
+
     /// The dialogue-boost renditions the served master actually declares —
     /// level plus the exact `NAME`, which is the matching
     /// `AVMediaSelectionOption.displayName`. Populated once the master is
@@ -692,6 +715,8 @@ public actor PrismCoreSession {
     ///   - dialogueBoost: extra "Dialogue Boost" audio renditions to derive
     ///     from the default track, one per level. See the `dialogueBoost`
     ///     doc on the primary initializer.
+    ///   - headphoneVirtualizer: an extra binaural rendition for headphones.
+    ///     See the `headphoneVirtualizer` doc on the primary initializer.
     public init(
         url: URL,
         httpHeaders: [String: String] = [:],
@@ -703,6 +728,7 @@ public actor PrismCoreSession {
         keyframeIndexCacheDirectory: URL? = nil,
         keyframeIndexCacheIdentity: SourceCacheIdentity? = nil,
         dialogueBoost: [DialogueBoostLevel] = [],
+        headphoneVirtualizer: Bool = false,
         preferredAudioLanguage: String? = nil,
         preferredSubtitleLanguage: String? = nil,
         preferredAudioStreamIndex: Int? = nil,
@@ -736,6 +762,7 @@ public actor PrismCoreSession {
             keyframeIndexCacheDirectory: keyframeIndexCacheDirectory,
             keyframeIndexCacheIdentity: keyframeIndexCacheIdentity,
             dialogueBoost: dialogueBoost,
+            headphoneVirtualizer: headphoneVirtualizer,
             preferredAudioLanguage: preferredAudioLanguage,
             preferredSubtitleLanguage: preferredSubtitleLanguage,
             preferredAudioStreamIndex: preferredAudioStreamIndex,
@@ -786,6 +813,22 @@ public actor PrismCoreSession {
     ///   keyframe plan: an index that did not load in time, a live source)
     ///   leaves them out too, as it does every bridged track but the
     ///   DEFAULT one — see `audioRenditionProductions`.
+    /// - Parameter headphoneVirtualizer: **opt-in.** One extra rendition,
+    ///   `"<track> (Headphones / Virtual Surround)"`: the default track's 5.1
+    ///   or 7.1 bed rendered binaurally (Apple's `AUSpatialMixer`, headphone
+    ///   HRTF — the listener's personalized one where the system has it —
+    ///   no head tracking) and encoded as AAC-LC stereo. It derives exactly
+    ///   like a dialogue-boost level: its own decoder (so a stream-copied
+    ///   EAC3/AC3 5.1 works too), lazy in a planned session, left out of a
+    ///   sequential one and of the muxed shape, and the base track is
+    ///   untouched. It is declared `AUTOSELECT=NO` with no characteristic,
+    ///   so AVFoundation never picks it: select it yourself when the route is
+    ///   headphones, and not on AirPods/Beats with Spatial Audio on (or set
+    ///   `AVPlayerItem.allowedAudioSpatializationFormats = .multichannel`
+    ///   while it plays) — binaural stereo spatialized again sounds wrong.
+    ///   Stereo and mono tracks, other layouts (6.1, 7.1.4, …), and systems
+    ///   without the mixer get no rendition (`isHeadphoneVirtualizerAvailable`);
+    ///   `headphoneRenditions` reports what the master declares.
     /// - Parameter preferredAudioLanguage: the language the viewer wants to
     ///   hear, as a BCP-47 / ISO-639 tag (`"cs"`, `"ces"`, `"cze"` and
     ///   `"cs-CZ"` all mean the same thing — see `LanguageMatch`). The
@@ -941,6 +984,7 @@ public actor PrismCoreSession {
         keyframeIndexCacheDirectory: URL? = nil,
         keyframeIndexCacheIdentity: SourceCacheIdentity? = nil,
         dialogueBoost: [DialogueBoostLevel] = [],
+        headphoneVirtualizer: Bool = false,
         preferredAudioLanguage: String? = nil,
         preferredSubtitleLanguage: String? = nil,
         preferredAudioStreamIndex: Int? = nil,
@@ -971,6 +1015,7 @@ public actor PrismCoreSession {
             keyframeIndexCacheDirectory: keyframeIndexCacheDirectory,
             keyframeIndexCacheIdentity: keyframeIndexCacheIdentity,
             dialogueBoost: dialogueBoost,
+            headphoneVirtualizer: headphoneVirtualizer,
             preferredAudioLanguage: preferredAudioLanguage,
             preferredSubtitleLanguage: preferredSubtitleLanguage,
             preferredAudioStreamIndex: preferredAudioStreamIndex,
@@ -1043,6 +1088,7 @@ public actor PrismCoreSession {
             sequentialPlaylist: sequentialPlaylist,
             forceMuxed: forceMuxedShape,
             dialogueBoost: dialogueBoost,
+            headphoneVirtualizer: headphoneVirtualizer,
             preferredAudioLanguage: preferredAudioLanguage,
             preferredSubtitleLanguage: preferredSubtitleLanguage,
             preferredAudioStreamIndex: preferredAudioStreamIndex,
@@ -1127,6 +1173,7 @@ public actor PrismCoreSession {
         keyframeIndexCacheDirectory: URL? = nil,
         keyframeIndexCacheIdentity: SourceCacheIdentity? = nil,
         dialogueBoost: [DialogueBoostLevel] = [],
+        headphoneVirtualizer: Bool = false,
         preferredAudioLanguage: String? = nil,
         preferredSubtitleLanguage: String? = nil,
         preferredAudioStreamIndex: Int? = nil,
@@ -1157,6 +1204,7 @@ public actor PrismCoreSession {
             keyframeIndexCacheDirectory: keyframeIndexCacheDirectory,
             keyframeIndexCacheIdentity: keyframeIndexCacheIdentity,
             dialogueBoost: dialogueBoost,
+            headphoneVirtualizer: headphoneVirtualizer,
             preferredAudioLanguage: preferredAudioLanguage,
             preferredSubtitleLanguage: preferredSubtitleLanguage,
             preferredAudioStreamIndex: preferredAudioStreamIndex,
@@ -1297,6 +1345,7 @@ public actor PrismCoreSession {
             keyframeIndexCacheDirectory: options.keyframeIndexCacheDirectory,
             keyframeIndexCacheIdentity: options.keyframeIndexCacheIdentity,
             dialogueBoost: options.dialogueBoost,
+            headphoneVirtualizer: options.headphoneVirtualizer,
             preferredAudioLanguage: options.preferredAudioLanguage,
             preferredSubtitleLanguage: options.preferredSubtitleLanguage,
             preferredAudioStreamIndex: options.preferredAudioStreamIndex,
@@ -1762,6 +1811,7 @@ public actor PrismCoreSession {
                 forceMuxedShape: options.forceMuxedShape,
                 keyframeIndexCacheEnabled: options.keyframeIndexCacheDirectory != nil,
                 dialogueBoost: options.dialogueBoost.map(\.rawValue),
+                headphoneVirtualizer: options.headphoneVirtualizer,
                 preferredAudioLanguage: options.preferredAudioLanguage,
                 preferredSubtitleLanguage: options.preferredSubtitleLanguage,
                 audioDelaySeconds: options.audioDelaySeconds,
@@ -1814,10 +1864,12 @@ public actor PrismCoreSession {
                 audioRenditionProductions: productions.map { production in
                     let counts = suspensions.first {
                         $0.streamIndex == production.streamIndex && $0.dialogueBoost == production.dialogueBoost
+                            && $0.headphones == production.headphones
                     }
                     return .init(streamIndex: production.streamIndex, dialogueBoost: production.dialogueBoost?.rawValue,
                                  encodes: production.encodes, production: production.production.rawValue,
-                                 suspensions: counts?.suspended, resumptions: counts?.resumed)
+                                 suspensions: counts?.suspended, resumptions: counts?.resumed,
+                                 headphones: production.headphones ? true : nil)
                 },
                 audioRenditionSummary: productions.isEmpty ? nil : AudioRenditionProduction.summary(productions),
                 objectAudio: objectAudio.map {

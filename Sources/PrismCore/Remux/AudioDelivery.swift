@@ -334,21 +334,26 @@ public struct AudioRenditionProduction: Sendable, Equatable {
     public let streamIndex: Int
     /// Set on a dialogue-boost rendition, `nil` on a track's own.
     public let dialogueBoost: DialogueBoostLevel?
-    /// Whether the rendition re-encodes (bridge or boost) rather than copies.
+    /// Whether the rendition re-encodes (bridge, boost or headphones) rather than copies.
     public let encodes: Bool
     public let production: Production
+    /// Whether this is the headphone (binaural) rendition derived from the
+    /// stream — which, like a boost, shares `streamIndex` with the track's own.
+    public let headphones: Bool
 
     public init(
-        streamIndex: Int, dialogueBoost: DialogueBoostLevel?, encodes: Bool, production: Production
+        streamIndex: Int, dialogueBoost: DialogueBoostLevel?, encodes: Bool, production: Production,
+        headphones: Bool = false
     ) {
         self.streamIndex = streamIndex
         self.dialogueBoost = dialogueBoost
         self.encodes = encodes
         self.production = production
+        self.headphones = headphones
     }
 
     /// One line for a host's startup log, e.g.
-    /// `eager #1; lazy #2 #3 #1/boost-medium #1/boost-high; omitted none`.
+    /// `eager #1; lazy #2 #3 #1/boost-medium #1/boost-high #1/headphones; omitted none`.
     /// A stream index rather than a language: the line is for whoever reads
     /// the log next to the probe's track list, which is indexed the same way.
     public static func summary(_ productions: [AudioRenditionProduction]) -> String {
@@ -357,6 +362,7 @@ public struct AudioRenditionProduction: Sendable, Equatable {
             guard !matching.isEmpty else { return "none" }
             return matching.map { entry in
                 "#\(entry.streamIndex)" + (entry.dialogueBoost.map { "/boost-\($0.rawValue)" } ?? "")
+                    + (entry.headphones ? "/headphones" : "")
             }.joined(separator: " ")
         }
         return "eager \(names(.eager)); lazy \(names(.lazy)); omitted \(names(.omitted))"
