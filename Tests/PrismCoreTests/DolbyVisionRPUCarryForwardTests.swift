@@ -157,6 +157,19 @@ struct DolbyVisionRPUCarryForwardTests {
         #expect(carry.carriedRPUs == 0)
     }
 
+    @Test func annexBRefusesADanglingStartCode() throws {
+        // A start code with no unit behind it: appending after it would read
+        // back as an empty NAL, not as the RPU.
+        let carry = try #require(DolbyVisionRPUCarryForward(framing: .annexB))
+        _ = carry.process(packet: annexB([slice, rpuA]))
+        #expect(carry.process(packet: annexB([slice]) + [0x00, 0x00, 0x01]) == nil)
+        #expect(carry.process(packet: annexB([slice]) + [0x00, 0x00, 0x00, 0x01]) == nil)
+        #expect(carry.process(packet: [0x00, 0x00, 0x00, 0x01]) == nil)
+        #expect(carry.carriedRPUs == 0)
+        // and the RPU is still in force
+        #expect(carry.process(packet: annexB([slice])) == annexB([slice, rpuA]))
+    }
+
     @Test func runsOnlyWhereTheDecoderRunsDolbyVision() {
         // Dolby Vision declared and its record served: 8.1, 8.4, 5, converted 7.
         #expect(DolbyVisionRPUCarryForward.forSession(declared: dv(profile: 8), stripsRecord: false, isHEVC: true, lengthSize: 4) != nil)

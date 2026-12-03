@@ -164,9 +164,9 @@ final class DolbyVisionRPUCarryForward {
         guard let first = startCodeLength(at: 0) else { return nil }
         var units: [HEVCNALUnits.Unit] = []
         var unitStart = first
-        var cursor = first
-        while unitStart < count {
+        while true {
             // The next `00 00 01`, or the end of the packet.
+            var cursor = unitStart
             while cursor + 2 < count, !(base[cursor] == 0 && base[cursor + 1] == 0 && base[cursor + 2] == 1) {
                 cursor += 1
             }
@@ -175,6 +175,12 @@ final class DolbyVisionRPUCarryForward {
             // zero of a four-byte start code, or `trailing_zero_8bits`.
             var end = next
             while end > unitStart, base[end - 1] == 0 { end -= 1 }
+            // The length check also refuses a start code with nothing behind
+            // it — a packet that is only one, or ends in one. Skipping it
+            // instead (as this walk once did; the `dovi-rpu-carry` fuzz
+            // target's re-read invariant exposed it) put the appended RPU
+            // behind a dangling start code, where the output reads back as an
+            // empty NAL and no RPU at all.
             guard end - unitStart >= 2, base[unitStart] & 0x80 == 0, base[unitStart + 1] & 0x07 != 0
             else { return nil }
             units.append(HEVCNALUnits.Unit(
@@ -182,10 +188,9 @@ final class DolbyVisionRPUCarryForward {
                 layerID: ((base[unitStart] & 0x01) << 5) | (base[unitStart + 1] >> 3),
                 bytes: UnsafeBufferPointer(start: base + unitStart, count: end - unitStart)
             ))
+            guard next < count else { return units }
             unitStart = next + 3
-            cursor = unitStart
         }
-        return units
     }
 
     /// The array shape, for tests: the processed packet, or `nil` when it
