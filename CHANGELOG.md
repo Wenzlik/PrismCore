@@ -26,7 +26,10 @@ source-compatible.)
   `runtime.dolbyVisionCarriedRPUs` in the diagnostic report, published at the
   tail cut too, so the last fragment counts and a clip shorter than one
   segment does not report `nil` (the Profile 7 conversion stats now get the
-  same tail update). Synthetic tests only; no device run yet.
+  same tail update). The carry's Annex-B walk refuses a packet ending in a
+  bare start code (an RPU behind it would read back as an empty NAL), and
+  the carry has its own fuzz target, `dovi-rpu-carry`. Synthetic tests only;
+  no device run yet.
 
 ## [4.0.9] — 2026-11-25
 
