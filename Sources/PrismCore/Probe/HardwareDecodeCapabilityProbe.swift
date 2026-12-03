@@ -196,14 +196,23 @@ enum HardwareDecodeCapabilityProbe {
         offset += 1
         guard skipParameterSets(count: ppsCount) else { return nil }
 
-        guard ![66, 77, 88].contains(profile), offset + 3 <= bytes.count else {
+        guard ![66, 77, 88].contains(profile), offset < bytes.count else {
             return FormatSummary(profile: profile, chromaFormat: nil, lumaBitDepth: nil, chromaBitDepth: nil)
         }
+        // An extension that is there must be whole: the three format bytes,
+        // numOfSequenceParameterSetExt and every entry it declares. A cut-off
+        // one would otherwise summarise to the same cache key as the intact
+        // record and take over its cached refusal.
+        let extensionStart = offset
+        guard offset + 4 <= bytes.count else { return nil }
+        let spsExtCount = Int(bytes[offset + 3])
+        offset += 4
+        guard skipParameterSets(count: spsExtCount) else { return nil }
         return FormatSummary(
             profile: profile,
-            chromaFormat: bytes[offset] & 0x03,
-            lumaBitDepth: (bytes[offset + 1] & 0x07) + 8,
-            chromaBitDepth: (bytes[offset + 2] & 0x07) + 8
+            chromaFormat: bytes[extensionStart] & 0x03,
+            lumaBitDepth: (bytes[extensionStart + 1] & 0x07) + 8,
+            chromaBitDepth: (bytes[extensionStart + 2] & 0x07) + 8
         )
     }
 
