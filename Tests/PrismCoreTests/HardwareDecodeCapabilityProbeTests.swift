@@ -68,6 +68,8 @@ struct HardwareDecodeCapabilityProbeTests {
         return bytes
     }
 
+    /// Header plus VPS/SPS/PPS arrays of one stub NAL each — the arrays must
+    /// be present and complete for the record to classify at all.
     private func hvcC(profile: UInt8, chroma: UInt8 = 1, depth: UInt8 = 10) -> [UInt8] {
         let compatibility = UInt32(1) << (31 - UInt32(profile))
         return [
@@ -78,7 +80,10 @@ struct HardwareDecodeCapabilityProbeTests {
             120,                                 // level 4.0
             0xF0, 0x00, 0xFC,
             0xFC | chroma, 0xF8 | (depth - 8), 0xF8 | (depth - 8),
-            0x00, 0x00, 0x0F, 0x00,
+            0x00, 0x00, 0x0F, 0x03,              // 4-byte lengths, 3 arrays
+            0xA0, 0x00, 0x01, 0x00, 0x02, 0x40, 0x01,  // VPS
+            0xA1, 0x00, 0x01, 0x00, 0x02, 0x42, 0x01,  // SPS
+            0xA2, 0x00, 0x01, 0x00, 0x02, 0x44, 0x01,  // PPS
         ]
     }
 
@@ -200,6 +205,49 @@ struct HardwareDecodeCapabilityProbeTests {
         #expect(device.queries == 0)
     }
 
+    @Test("a record cut short or without an SPS never classifies, even against a filled cache")
+    func damagedRecordsStayUnclassified() {
+        let cache = Probe.Cache()
+        let refusing = Device(.rejected(status: -12906))
+        let rext = hvcC(profile: 4, chroma: 2)
+        #expect(verdict(.hevc, rext, device: refusing, cache: cache).routesToSoftware)
+        #expect(refusing.queries == 1)
+
+        var noSPS = Array(rext.prefix(23))
+        noSPS[22] = 0x02
+        noSPS += [0xA0, 0x00, 0x01, 0x00, 0x02, 0x40, 0x01, 0xA2, 0x00, 0x01, 0x00, 0x02, 0x44, 0x01]
+        let damaged: [(Probe.Codec, [UInt8])] = [
+            // The header alone, still announcing three arrays: same cache key
+            // as the refused Rext record above, so a parse would take `.rejected`.
+            (.hevc, Array(rext.prefix(23))),
+            (.hevc, Array(rext.dropLast(1))),  // last PPS byte missing
+            (.hevc, noSPS),
+            // avcC with zero SPS.
+            (.h264, [0x01, 110, 0x00, 0x1F, 0xFF, 0xE0, 0x00]),
+        ]
+        for (codec, bytes) in damaged {
+            let result = verdict(codec, bytes, device: refusing, cache: cache)
+            guard case .unclassified = result else {
+                Issue.record("\(codec) \(bytes): expected unclassified, got \(result)")
+                continue
+            }
+        }
+        #expect(refusing.queries == 1)
+    }
+
+    @Test("a reserved AV1 profile keeps the codec-only gate")
+    func av1ReservedProfileIsUnclassified() {
+        for profile: UInt8 in [3, 7] {
+            let result = verdict(.av1, av1C(profile: profile))
+            guard case .unclassified = result else {
+                Issue.record("profile \(profile): expected unclassified, got \(result)")
+                continue
+            }
+        }
+        // The exact record from review: marker+version, seq_profile 7.
+        #expect(!verdict(.av1, [0x81, 0xE8, 0x00, 0x00]).routesToSoftware)
+    }
+
     // MARK: - Cache
 
     @Test("the device is asked once per format; a temporary refusal is asked again")
@@ -249,14 +297,36 @@ struct HardwareDecodeCapabilityProbeTests {
     }
 
     #if canImport(VideoToolbox)
+    /// iOS 16 has no require-hardware key, so the query answers
+    /// `.undetermined` there by design.
+    static var canRequireHardware: Bool {
+        if #available(iOS 17, *) { return true }
+        return false
+    }
+
+    /// Opt-in (`PRISMCORE_HW_DECODE=1`) for a named device run: the shared
+    /// hardware decoder can be busy or missing on a CI host, and the routing
+    /// rules are already pinned on the injected device above.
     @Test(
         "the real device accepts H.264 High 8-bit",
+        .enabled(if: ProcessInfo.processInfo.environment["PRISMCORE_HW_DECODE"] == "1"),
+        .enabled(if: HardwareDecodeCapabilityProbeTests.canRequireHardware),
+        // A virtualised Mac may have no hardware H.264 at all.
         .enabled(if: VTIsHardwareDecodeSupported(kCMVideoCodecType_H264))
     )
     func realDeviceAcceptsHigh() {
-        // Only where hardware H.264 exists at all — a virtualised CI Mac may have
-        // none, and that is not what this test is about.
-        #expect(Probe.videoToolboxQuery(.h264, Data(Self.realHighAVCC), 320, 180) == .accepted)
+        let answer = Probe.videoToolboxQuery(.h264, Data(Self.realHighAVCC), 320, 180)
+        switch answer {
+        case .accepted:
+            break
+        case .undetermined(let why) where why == "VideoToolbox \(kVTVideoDecoderNotAvailableNowErr)":
+            // Hardware busy right now (another session, a backgrounded app):
+            // production keeps the native path on this, and it says nothing
+            // about the format, so it is no failure here either.
+            break
+        default:
+            Issue.record("expected the hardware decoder to accept H.264 High 8-bit, got \(answer)")
+        }
     }
     #endif
 }
