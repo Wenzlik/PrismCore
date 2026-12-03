@@ -1,6 +1,5 @@
 import Testing
 import Foundation
-import os
 #if canImport(VideoToolbox)
 import CoreMedia
 import VideoToolbox
@@ -16,14 +15,17 @@ struct HardwareDecodeCapabilityProbeTests {
     typealias Probe = HardwareDecodeCapabilityProbe
 
     /// Counts device queries and gives one fixed answer.
-    private final class Device: Sendable {
-        private let calls = OSAllocatedUnfairLock(initialState: 0)
+    // Safety: `calls` is read and written only under `lock` (NSLock, not `os`,
+    // so these tests build where `os` does not exist).
+    private final class Device: @unchecked Sendable {
+        private let lock = NSLock()
+        private var calls = 0
         let answer: Probe.DeviceAnswer
         init(_ answer: Probe.DeviceAnswer) { self.answer = answer }
-        var queries: Int { calls.withLock { $0 } }
+        var queries: Int { lock.withLock { calls } }
         var query: Probe.DeviceQuery {
             { [self] _, _, _, _ in
-                calls.withLock { $0 += 1 }
+                lock.withLock { calls += 1 }
                 return answer
             }
         }

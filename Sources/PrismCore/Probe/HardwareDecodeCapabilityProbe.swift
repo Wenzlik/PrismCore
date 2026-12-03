@@ -1,5 +1,4 @@
 import Foundation
-import os
 #if canImport(VideoToolbox)
 import CoreMedia
 import VideoToolbox
@@ -66,7 +65,10 @@ enum HardwareDecodeCapabilityProbe {
     /// deciding fields rather than the record bytes: two encodes of the same
     /// profile/chroma/depth/size class get the same answer, and a library of
     /// Hi10P episodes asks the device once.
-    final class Cache: Sendable {
+    // Safety: `answers` is read and written only under `lock`. NSLock rather
+    // than `OSAllocatedUnfairLock`: the `os` module does not exist on Linux,
+    // and this cache is part of the logic the pure tests run there.
+    final class Cache: @unchecked Sendable {
         struct Key: Hashable, Sendable {
             let codec: Codec
             let format: FormatSummary
@@ -77,14 +79,15 @@ enum HardwareDecodeCapabilityProbe {
 
         static let shared = Cache()
 
-        private let answers = OSAllocatedUnfairLock<[Key: DeviceAnswer]>(initialState: [:])
+        private let lock = NSLock()
+        private var answers: [Key: DeviceAnswer] = [:]
 
-        func answer(for key: Key) -> DeviceAnswer? { answers.withLock { $0[key] } }
+        func answer(for key: Key) -> DeviceAnswer? { lock.withLock { answers[key] } }
 
         // Two first probes of the same format may both ask the device; that is
         // two short sessions, cheaper than holding a lock across VideoToolbox.
         func store(_ answer: DeviceAnswer, for key: Key) {
-            answers.withLock { $0[key] = answer }
+            lock.withLock { answers[key] = answer }
         }
     }
 
