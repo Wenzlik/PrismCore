@@ -481,6 +481,9 @@ public actor PrismCoreSession {
     /// Where this session's playlists and segments live. Internal so the
     /// startup-cost benchmark can watch artifacts appear as they land.
     let workDirectory: URL
+    /// Marks `workDirectory` as live so another session's sweep of abandoned
+    /// directories (`SessionDirectorySweeper`) leaves it alone.
+    private let directoryLease: SessionDirectoryLease
     private let server: LoopbackHTTPServer
     /// Internal for the tests that need the bitstream's answer apart from
     /// the container's claim (`AudioDeliveryStore.objectAudioEvidence`).
@@ -1001,6 +1004,11 @@ public actor PrismCoreSession {
             .appendingPathComponent("PrismCore-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         self.workDirectory = directory
+        self.directoryLease = SessionDirectoryLease(directory: directory)
+        // `stop()` is the only cleanup a session gets, and a killed or crashed
+        // process never reaches it; the next session is where its directory
+        // is reclaimed. Throttled, and off this thread.
+        SessionDirectorySweeper.shared.sweepInBackground()
         // The demand seam (phase 5): the provider turns a fetch of a
         // not-yet-produced planned segment into a producer re-anchor and a
         // pending serve. Sources the remuxer can't plan (live, junk index)
@@ -2012,6 +2020,7 @@ public actor PrismCoreSession {
         await cachedPreview.clear()
         await server.stop()
         try? FileManager.default.removeItem(at: workDirectory)
+        directoryLease.release()
         if !joined, let producer {
             // Deliberately leaked. The alternative is to keep waiting, and
             // what the caller is waiting on is a thread parked inside a host's
