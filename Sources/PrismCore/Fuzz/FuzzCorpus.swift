@@ -29,6 +29,23 @@ package enum FuzzSeeds {
         "truehd-major-sync": [trueHDAtmosUnits],
         "flac-streaminfo": [flacMatroskaPrivate],
         "dovi-rpu-peak-align": [doviRPUNAL],
+        "dovi-rpu-carry": [doviCarryAnnexB, doviCarryAnnexBWithRPU, doviCarryLengthPrefixed],
+    ]
+
+    /// Access units for the RPU carry. Annex-B without an RPU — an AUD, a
+    /// slice behind a three-byte start code, and the `trailing_zero_8bits` a
+    /// transport-stream packet may end in — is the one the carry appends to;
+    /// the same with an RPU of its own replaces the remembered one; and a
+    /// length-prefixed one without, for the other carriage.
+    package static let doviCarryAnnexB: [UInt8] = [
+        0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50,               // AUD
+        0x00, 0x00, 0x01, 0x02, 0x01, 0xD0, 0x55, 0xAA, 0x00,   // TRAIL_R + trailing zero
+    ]
+    package static let doviCarryAnnexBWithRPU: [UInt8] =
+        doviCarryAnnexB + [0x00, 0x00, 0x00, 0x01, 0x7C, 0x01, 0x22, 0x33, 0x80]
+    package static let doviCarryLengthPrefixed: [UInt8] = [
+        0x00, 0x00, 0x00, 0x03, 0x46, 0x01, 0x50,
+        0x00, 0x00, 0x00, 0x05, 0x02, 0x01, 0xD0, 0x55, 0xAA,
     ]
 
     /// What libdovi would report for `doviRPUNAL` — the FEL peak aligner needs

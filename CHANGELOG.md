@@ -8,7 +8,89 @@ source-compatible.)
 
 ## [Unreleased]
 
+### Added
+
+- **Headphone (binaural virtual surround) rendition, opt-in** (Aether #3946,
+  phase 1). `headphoneVirtualizer: true` on the session
+  (`Options.headphoneVirtualizer`, default off) derives one extra rendition
+  from the default track, `"<track> (Headphones / Virtual Surround)"`: the
+  track's 5.1 or 7.1 bed is decoded, rendered binaurally with Apple's
+  `AUSpatialMixer` (`HeadphoneVirtualizer`: one input bus in `AmbienceBed`
+  mode, `UseOutputType` + headphones, head tracking off, personalized HRTF
+  `auto` where the OS has it, pulled synchronously from the producer thread —
+  no `AVAudioEngine`, frames out = frames in) and encoded AAC-LC stereo
+  (`mp4a.40.2`, `CHANNELS="2"`). It is produced exactly like a dialogue-boost
+  level: its own decoder (stream-copied EAC3/AC3 5.1 works too), lazy in a
+  planned session, suspended once left, omitted from a sequential session and
+  the muxed shape; the base track is untouched. FFmpeg's lone back pair
+  ("5.1") is placed as side surrounds Ls/Rs — as rear surrounds it would sit
+  behind the head; 7.1 keeps BL/BR as Rls/Rrs. The LFE bypasses the mixer
+  (whether `AmbienceBed` keeps it is undocumented) and is low-passed at
+  120 Hz into both ears; the output carries −3 dB of headroom. Stereo and mono
+  tracks, other layouts (6.1, 7.1.4, …) and systems where the mixer does not
+  initialize get no rendition — the master never promises one it cannot make.
+- **`AUTOSELECT` per audio rendition** (`MasterPlaylistBuilder.AudioRendition
+  .autoselect`). Every rendition keeps `AUTOSELECT=YES` except the headphone
+  one, which is `AUTOSELECT=NO`, `DEFAULT=NO` with no characteristic, so
+  AVFoundation never selects binaural stereo for a speaker route, or for
+  AirPods that would spatialize it a second time. The host selects it for a
+  plain headphone route and keeps `allowedAudioSpatializationFormats` at
+  `.multichannel` while it plays.
+- `PrismCoreSession.headphoneRenditions` (exact `NAME` + source stream index,
+  same lifecycle as `dialogueBoostRenditions`),
+  `PrismCoreSession.isHeadphoneVirtualizerAvailable`,
+  `FFmpegBuild.Capabilities.hasHeadphoneVirtualizer` (and its summary line),
+  `AudioRenditionProduction.headphones` (`#1/headphones` in the summary), and
+  the diagnostic report's `options.headphoneVirtualizer`,
+  `engine.capabilities.hasHeadphoneVirtualizer` and per-rendition
+  `headphones` flag.
+
+
 ### Fixed
+
+- A derived audio rendition (dialogue boost or headphone) whose `NAME` would
+  collide with another rendition in the group gets a deterministic ` 2`, ` 3`
+  … suffix, and that same name is reported by `dialogueBoostRenditions` /
+  `headphoneRenditions`, so a host matching by `NAME` finds the right one.
+  Source-track names are unchanged, duplicates included.
+
+Not measured yet: the renderer's latency and CPU on device (estimate 2–4 min
+of CPU per hour of 7.1 on an M2), and a listening test. The Atmos heights
+(7.1.4 through `HeightsBridge`), an HRTF choice and a level option are later
+phases.
+
+- **A killed or crashed session's work directory no longer stays in tmp.**
+  `stop()` was the only thing that removed `PrismCore-<UUID>`, so a process
+  ended by a kill, jetsam or crash left up to `segmentCacheBytes` (1 GiB by
+  default) behind until the OS reclaimed it. Each session now holds an
+  exclusive `flock` on a `.live` marker inside its directory for its whole
+  life — if the marker cannot be created or locked, the session initializer
+  throws (and removes the directory) rather than run unprotected — and
+  creating a session sweeps tmp in the background (`SessionDirectorySweeper`):
+  a `PrismCore-<UUID>` directory — never a symlink, never any other name —
+  older than an hour whose marker no running process holds is removed. At most once per ten minutes per process, and
+  only one process at a time (`PrismCore-sweep.lock`).
+
+- **Dolby Vision pictures without an RPU get the previous one.** Some UHD
+  Blu-ray remuxes carry the RPU (NAL type 62) on only part of their access
+  units, and Apple's Dolby Vision decoder drops an access unit without one —
+  together with every picture referencing it — so a native session decoded
+  about one frame per second. Wherever the served sample entry carries the
+  Dolby Vision record (8.1, 8.4, Profile 5, a converted Profile 7), an access
+  unit with no RPU now goes out with the last RPU written, exactly as it went
+  out (after conversion; never re-converted or re-aligned), appended as the
+  last NAL (`DolbyVisionRPUCarryForward`) — length-prefixed (MP4, Matroska)
+  and Annex-B (MPEG-TS, which has no `hvcC`) alike. Nothing is carried before the first
+  RPU; a re-anchor (and the re-open recovery through it) forgets it, an IRAP
+  picture without an RPU ends the carry so metadata never crosses a cut, and
+  a Profile 7 packet the converter could not rewrite ends it too. The count is
+  `runtime.dolbyVisionCarriedRPUs` in the diagnostic report, published at the
+  tail cut too, so the last fragment counts and a clip shorter than one
+  segment does not report `nil` (the Profile 7 conversion stats now get the
+  same tail update). The carry's Annex-B walk refuses a packet ending in a
+  bare start code (an RPU behind it would read back as an empty NAL), and
+  the carry has its own fuzz target, `dovi-rpu-carry`. Synthetic tests only;
+  no device run yet.
 
 - **Formats the hardware cannot decode go to the software path instead of a
   black picture.** H.264 High 10 (Hi10P), H.264 4:2:2/4:4:4, HEVC Rext

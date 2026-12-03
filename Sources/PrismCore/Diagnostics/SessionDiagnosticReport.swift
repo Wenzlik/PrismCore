@@ -121,6 +121,8 @@ public struct SessionDiagnosticReport: Sendable, Equatable, Codable {
             public var isAV1HardwareSupported: Bool
             public var hasDialogueBoost: Bool
             public var gpuDeinterlacer: String?
+            /// Optional so a report written before the field decodes.
+            public var hasHeadphoneVirtualizer: Bool? = nil
         }
 
         static var current: Engine {
@@ -140,7 +142,8 @@ public struct SessionDiagnosticReport: Sendable, Equatable, Codable {
                     av1Decoder: build.av1Decoder,
                     isAV1HardwareSupported: build.isAV1HardwareSupported,
                     hasDialogueBoost: build.hasDialogueBoost,
-                    gpuDeinterlacer: build.gpuDeinterlacer
+                    gpuDeinterlacer: build.gpuDeinterlacer,
+                    hasHeadphoneVirtualizer: build.hasHeadphoneVirtualizer
                 ),
                 platform: platformName,
                 osVersion: "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
@@ -209,6 +212,9 @@ public struct SessionDiagnosticReport: Sendable, Equatable, Codable {
         public var forceMuxedShape: Bool
         public var keyframeIndexCacheEnabled: Bool
         public var dialogueBoost: [String]
+        /// Whether the host asked for the headphone rendition (what the
+        /// master declares is the run's `audioRenditionProductions`).
+        public var headphoneVirtualizer: Bool? = nil
         public var preferredAudioLanguage: String?
         public var preferredSubtitleLanguage: String?
         public var audioDelaySeconds: Double
@@ -319,6 +325,11 @@ public struct SessionDiagnosticReport: Sendable, Equatable, Codable {
         /// track's "not preserved" shows in a field log.
         public var audioTracks: [AudioTrack]? = nil
         public var dolbyVisionConversion: DolbyVisionConversion?
+        /// Dolby Vision access units that arrived without an RPU and went out
+        /// with the previous one (`DolbyVisionRPUCarryForward`). `nil` when
+        /// the session does not decode as Dolby Vision, or a report older
+        /// than this field.
+        public var dolbyVisionCarriedRPUs: Int? = nil
         public var retention: Retention
         /// The remux's terminal error, classified, once it died.
         public var remuxFailure: Failure?
@@ -365,6 +376,9 @@ public struct SessionDiagnosticReport: Sendable, Equatable, Codable {
             /// (a stream copy, or any rendition of a sequential session).
             public var suspensions: Int? = nil
             public var resumptions: Int? = nil
+            /// `true` on the headphone (binaural) rendition, which shares its
+            /// `streamIndex` with the track's own; `nil` on every other.
+            public var headphones: Bool? = nil
         }
 
         public struct AudioTrack: Sendable, Equatable, Codable {
