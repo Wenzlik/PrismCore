@@ -25,7 +25,8 @@ source-compatible.)
   — no or Annex-B extradata, a temporary VideoToolbox refusal, iOS 16 (no
   require-hardware key) — keeps the native path as before. The verdict is
   reported as `VideoTrackInfo.hardwareDecode`. A damaged record (an `hvcC` or
-  `avcC` cut short or without an SPS, a reserved AV1 profile) is unclassified
+  `avcC` cut short, without an SPS or with an empty parameter-set entry, a
+  reserved AV1 profile) is unclassified
   too, so it can neither take nor plant a cached refusal for the real format.
   Unit-tested with an injected device answer (the cache uses `NSLock`, so the
   pure tests build without `os`); the real-device query is opt-in
