@@ -2152,6 +2152,17 @@ final class HLSRemuxer: @unchecked Sendable {
             servedTimelineBase = writer.timelineBases
         }
 
+        // Published at every cut — the regular ones AND the tail — so the
+        // report counts what the last fragment carried, and a clip shorter
+        // than the first boundary (which only ever cuts at the tail) does not
+        // read `nil` after carrying RPUs.
+        func recordDolbyVisionStats() {
+            if let dolbyVisionConverter { recordConversionStats(dolbyVisionConverter) }
+            if let dolbyVisionCarryForward {
+                conversionStatsLock.withLock { storedCarriedRPUs = dolbyVisionCarryForward.carriedRPUs }
+            }
+        }
+
         func emitSegment(endPTS: Int64) throws {
             // Whatever this cut wrote — init alone, or init + variant +
             // renditions — is on disk by the time the defer runs, which is
@@ -2218,10 +2229,7 @@ final class HLSRemuxer: @unchecked Sendable {
             // Refreshed per segment rather than once at EOF: a host that wants to
             // log "Dolby Vision engaged" can read it as soon as playback starts,
             // and a session that is cancelled halfway still leaves a real count.
-            if let dolbyVisionConverter { recordConversionStats(dolbyVisionConverter) }
-            if let dolbyVisionCarryForward {
-                conversionStatsLock.withLock { storedCarriedRPUs = dolbyVisionCarryForward.carriedRPUs }
-            }
+            recordDolbyVisionStats()
         }
 
         /// Demand-driven jump: abandon the in-flight fragment, seek the
@@ -2850,6 +2858,8 @@ final class HLSRemuxer: @unchecked Sendable {
             // OLD offset's `audioN/` file of the tail as current; see the
             // same ordering in `emitSegment`.
             if let tailIndex { residentSegments.markProduced(index: tailIndex) }
+            // Before the broadcast, so a host woken by the tail reads its count.
+            recordDolbyVisionStats()
             // A sub-first-target source cuts here for the first time, so this
             // can be the write the readiness gate is waiting on.
             landed?.broadcast()
