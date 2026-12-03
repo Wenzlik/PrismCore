@@ -179,12 +179,17 @@ enum HardwareDecodeCapabilityProbe {
         func skipParameterSets(count: Int) -> Bool {
             for _ in 0..<count {
                 guard offset + 2 <= bytes.count else { return false }
-                offset += 2 + (Int(bytes[offset]) << 8 | Int(bytes[offset + 1]))
+                let length = Int(bytes[offset]) << 8 | Int(bytes[offset + 1])
+                // An empty entry is no parameter set at all; counting it would
+                // let a record with no SPS bytes pass as one that has an SPS.
+                guard length > 0 else { return false }
+                offset += 2 + length
             }
             return offset <= bytes.count
         }
-        // No SPS: nothing for VideoToolbox to judge, and its refusal would be
-        // cached for every real record of the same profile (see hevcSummary).
+        // No SPS (or only empty ones): nothing for VideoToolbox to judge, and
+        // its refusal would be cached for every real record of the same
+        // profile (see hevcSummary).
         let spsCount = Int(bytes[5] & 0x1F)
         guard spsCount > 0, skipParameterSets(count: spsCount), offset < bytes.count else { return nil }
         let ppsCount = Int(bytes[offset])
@@ -205,8 +210,8 @@ enum HardwareDecodeCapabilityProbe {
     /// `HEVCDecoderConfigurationRecord`: chroma format and bit depths sit at
     /// fixed offsets 16–18 of the 23-byte header.
     ///
-    /// The parameter-set arrays after the header must be all there, with an
-    /// SPS among them. The cache is keyed by the header fields, so a record cut
+    /// The parameter-set arrays after the header must be all there, with no
+    /// empty entries and a non-empty SPS among them. The cache is keyed by the header fields, so a record cut
     /// short (or with no SPS for VideoToolbox to judge) that still parsed would
     /// inherit the real format's cached refusal — or plant its own refusal for
     /// the real format — and corrupt extradata would force software where the
@@ -222,7 +227,11 @@ enum HardwareDecodeCapabilityProbe {
             offset += 3
             for _ in 0..<nalCount {
                 guard offset + 2 <= bytes.count else { return nil }
-                offset += 2 + (Int(bytes[offset]) << 8 | Int(bytes[offset + 1]))
+                let length = Int(bytes[offset]) << 8 | Int(bytes[offset + 1])
+                // A zero-length entry carries no NAL, so an SPS array made of
+                // one would otherwise count as an SPS VideoToolbox never sees.
+                guard length > 0 else { return nil }
+                offset += 2 + length
             }
         }
         guard hasSPS, offset <= bytes.count else { return nil }

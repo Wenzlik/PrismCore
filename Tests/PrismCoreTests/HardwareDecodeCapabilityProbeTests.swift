@@ -212,6 +212,9 @@ struct HardwareDecodeCapabilityProbeTests {
         let rext = hvcC(profile: 4, chroma: 2)
         #expect(verdict(.hevc, rext, device: refusing, cache: cache).routesToSoftware)
         #expect(refusing.queries == 1)
+        let high10 = avcC(profile: 110, depth: 10)
+        #expect(verdict(.h264, high10, device: refusing, cache: cache).routesToSoftware)
+        #expect(refusing.queries == 2)
 
         var noSPS = Array(rext.prefix(23))
         noSPS[22] = 0x02
@@ -222,8 +225,13 @@ struct HardwareDecodeCapabilityProbeTests {
             (.hevc, Array(rext.prefix(23))),
             (.hevc, Array(rext.dropLast(1))),  // last PPS byte missing
             (.hevc, noSPS),
+            // An SPS array whose only entry is zero bytes long: same key as Rext.
+            (.hevc, Array(rext.prefix(22)) + [0x01, 0xA1, 0x00, 0x01, 0x00, 0x00]),
             // avcC with zero SPS.
             (.h264, [0x01, 110, 0x00, 0x1F, 0xFF, 0xE0, 0x00]),
+            // avcC announcing one SPS of length 0, then the High10 4:2:0
+            // extension: same key as the refused High10 record above.
+            (.h264, [0x01, 110, 0x00, 0x1F, 0xFF, 0xE1, 0x00, 0x00, 0x00, 0xFD, 0xFA, 0xFA, 0x00]),
         ]
         for (codec, bytes) in damaged {
             let result = verdict(codec, bytes, device: refusing, cache: cache)
@@ -232,7 +240,7 @@ struct HardwareDecodeCapabilityProbeTests {
                 continue
             }
         }
-        #expect(refusing.queries == 1)
+        #expect(refusing.queries == 2)
     }
 
     @Test("a reserved AV1 profile keeps the codec-only gate")
