@@ -8,6 +8,23 @@ source-compatible.)
 
 ## [Unreleased]
 
+### Fixed
+
+- **Dolby Vision pictures without an RPU get the previous one.** Some UHD
+  Blu-ray remuxes carry the RPU (NAL type 62) on only part of their access
+  units, and Apple's Dolby Vision decoder drops an access unit without one —
+  together with every picture referencing it — so a native session decoded
+  about one frame per second. Wherever the served sample entry carries the
+  Dolby Vision record (8.1, 8.4, Profile 5, a converted Profile 7), an access
+  unit with no RPU now goes out with the last RPU written, exactly as it went
+  out (after conversion; never re-converted or re-aligned), appended as the
+  last NAL (`DolbyVisionRPUCarryForward`). Nothing is carried before the first
+  RPU; a re-anchor (and the re-open recovery through it) forgets it, an IRAP
+  picture without an RPU ends the carry so metadata never crosses a cut, and
+  a Profile 7 packet the converter could not rewrite ends it too. The count is
+  `runtime.dolbyVisionCarriedRPUs` in the diagnostic report. Synthetic tests
+  only; no device run yet.
+
 ## [4.0.9] — 2026-11-25
 
 Source-compatible: retention anchored on the player's read front, per-path
