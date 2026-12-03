@@ -27,8 +27,8 @@ source-compatible.)
   reported as `VideoTrackInfo.hardwareDecode`. A damaged record (an `hvcC` or
   `avcC` cut short (a partial chroma/bit-depth extension or SPS extension
   entries included), without an SPS or PPS (or, for `hvcC`, without a VPS) or
-  with an empty parameter-set entry, a
-  reserved AV1 profile) is unclassified
+  with an empty parameter-set entry or one whose NAL header names a different
+  unit, a reserved AV1 profile) is unclassified
   too, so it can neither take nor plant a cached refusal for the real format.
   Unit-tested with an injected device answer (the cache uses `NSLock`, so the
   pure tests build without `os`); the real-device query is opt-in
