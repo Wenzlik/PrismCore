@@ -154,8 +154,13 @@ enum HardwareDecodeCapabilityProbe {
             // Without av1C only the codec gate applies, as before this check.
             return .unclassified(reason: "no av1C record")
         }
+        // seq_profile 3–7 are reserved: that is a garbled record, not a format
+        // known to lack hardware, so it keeps the codec-only gate.
+        guard record.profile <= 2 else {
+            return .unclassified(reason: "reserved AV1 profile \(record.profile)")
+        }
         guard record.profile == 0 else {
-            let name = record.profile == 1 ? "High" : record.profile == 2 ? "Professional" : "\(record.profile)"
+            let name = record.profile == 1 ? "High" : "Professional"
             return .software(reason: "AV1 \(name) profile has no hardware decoder")
         }
         return .native
@@ -178,7 +183,10 @@ enum HardwareDecodeCapabilityProbe {
             }
             return offset <= bytes.count
         }
-        guard skipParameterSets(count: Int(bytes[5] & 0x1F)), offset < bytes.count else { return nil }
+        // No SPS: nothing for VideoToolbox to judge, and its refusal would be
+        // cached for every real record of the same profile (see hevcSummary).
+        let spsCount = Int(bytes[5] & 0x1F)
+        guard spsCount > 0, skipParameterSets(count: spsCount), offset < bytes.count else { return nil }
         let ppsCount = Int(bytes[offset])
         offset += 1
         guard skipParameterSets(count: ppsCount) else { return nil }
@@ -196,8 +204,28 @@ enum HardwareDecodeCapabilityProbe {
 
     /// `HEVCDecoderConfigurationRecord`: chroma format and bit depths sit at
     /// fixed offsets 16–18 of the 23-byte header.
+    ///
+    /// The parameter-set arrays after the header must be all there, with an
+    /// SPS among them. The cache is keyed by the header fields, so a record cut
+    /// short (or with no SPS for VideoToolbox to judge) that still parsed would
+    /// inherit the real format's cached refusal — or plant its own refusal for
+    /// the real format — and corrupt extradata would force software where the
+    /// rule is to keep the native path when unsure.
     static func hevcSummary(_ bytes: [UInt8]) -> FormatSummary? {
         guard bytes.count >= 23, bytes[0] == 1 else { return nil }
+        var offset = 23
+        var hasSPS = false
+        for _ in 0..<Int(bytes[22]) {
+            guard offset + 3 <= bytes.count else { return nil }
+            let nalCount = Int(bytes[offset + 1]) << 8 | Int(bytes[offset + 2])
+            if bytes[offset] & 0x3F == 33, nalCount > 0 { hasSPS = true }
+            offset += 3
+            for _ in 0..<nalCount {
+                guard offset + 2 <= bytes.count else { return nil }
+                offset += 2 + (Int(bytes[offset]) << 8 | Int(bytes[offset + 1]))
+            }
+        }
+        guard hasSPS, offset <= bytes.count else { return nil }
         let compatibility = (UInt32(bytes[2]) << 24) | (UInt32(bytes[3]) << 16)
             | (UInt32(bytes[4]) << 8) | UInt32(bytes[5])
         var profile = bytes[1] & 0x1F
