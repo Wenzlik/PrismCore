@@ -92,6 +92,31 @@ phases.
   the carry has its own fuzz target, `dovi-rpu-carry`. Synthetic tests only;
   no device run yet.
 
+- **Formats the hardware cannot decode go to the software path instead of a
+  black picture.** H.264 High 10 (Hi10P), H.264 4:2:2/4:4:4, HEVC Rext
+  (4:2:2/4:4:4, 12-bit) and AV1 High/Professional rode the remux path because
+  the gate looked at the codec only; `AVPlayer` opened them, reached
+  `readyToPlay` and played sound over black. The probe now reads the
+  configuration record (`avcC` / `hvcC` / `av1C`) and, for the suspicious
+  profiles only, asks the device with a short hardware-only VideoToolbox
+  decompression session (`HardwareDecodeCapabilityProbe`, one answer cached per
+  format). A refusal makes the video `.unsupported` and `PrismCoreEngine.decide`
+  routes it to the software path with the reason; AV1 needs no session (Main
+  profile only, on top of the existing `isAV1Supported` gate). Ordinary 8-bit
+  4:2:0 H.264 and HEVC Main/Main 10 are never queried. Anything unclassifiable
+  — no or Annex-B extradata, a temporary VideoToolbox refusal, iOS 16 (no
+  require-hardware key) — keeps the native path as before. The verdict is
+  reported as `VideoTrackInfo.hardwareDecode`. A damaged record (an `hvcC` or
+  `avcC` cut short (a partial chroma/bit-depth extension or SPS extension
+  entries included), without an SPS or PPS (or, for `hvcC`, without a VPS) or
+  with an empty parameter-set entry or one whose NAL header names a different
+  unit, a reserved AV1 profile) is unclassified
+  too, so it can neither take nor plant a cached refusal for the real format.
+  Unit-tested with an injected device answer (the cache uses `NSLock`, so the
+  pure tests build without `os`); the real-device query is opt-in
+  (`PRISMCORE_HW_DECODE=1`). Not yet verified on a device with real
+  Hi10P/Rext/AV1 High media.
+
 ## [4.0.9] — 2026-11-25
 
 Source-compatible: retention anchored on the player's read front, per-path

@@ -405,6 +405,11 @@ public struct VideoTrackInfo: Sendable, Equatable {
     public let dolbyVision: DolbyVisionConfiguration?
     public let dynamicRange: DynamicRange
     public let copyability: StreamCopyability
+    /// Whether this device decodes the stream's exact format (profile, chroma,
+    /// bit depth) in hardware; `nil` for codecs the remux path never carries.
+    /// A `.software` verdict is why an H.264 or HEVC `copyability` reads
+    /// `.unsupported`.
+    public let hardwareDecode: HardwareDecodeVerdict?
 
 
     /// Explicit, with new-field defaults — the SourceInfo rule: fields can be
@@ -434,7 +439,8 @@ public struct VideoTrackInfo: Sendable, Equatable {
         dolbyVision: DolbyVisionConfiguration?,
         dynamicRange: DynamicRange,
         copyability: StreamCopyability,
-        codedFieldOrder: CodedFieldOrder = .unknown
+        codedFieldOrder: CodedFieldOrder = .unknown,
+        hardwareDecode: HardwareDecodeVerdict? = nil
     ) {
         self.streamIndex = streamIndex
         self.codecName = codecName
@@ -461,6 +467,7 @@ public struct VideoTrackInfo: Sendable, Equatable {
         self.dolbyVision = dolbyVision
         self.dynamicRange = dynamicRange
         self.copyability = copyability
+        self.hardwareDecode = hardwareDecode
     }
 
     public enum FrameRateSource: String, Sendable, Equatable {
@@ -1222,6 +1229,26 @@ public enum SourceProbe {
         let reportedFieldOrder = verifiedFieldOrder ?? fieldOrder(from: par.field_order)
         let interlacedVerdict = verifiedFieldOrder?.isInterlaced == true
 
+        // A codec the pipeline carries is not yet a picture: Hi10P, 4:2:2/4:4:4,
+        // HEVC Rext and non-Main AV1 reach `readyToPlay` in AVPlayer and then
+        // play sound over black where the hardware has no decoder for them.
+        let hardwareDecode: HardwareDecodeVerdict? = {
+            let codec: HardwareDecodeCapabilityProbe.Codec
+            switch par.codec_id {
+            case AV_CODEC_ID_H264: codec = .h264
+            case AV_CODEC_ID_HEVC: codec = .hevc
+            case AV_CODEC_ID_AV1: codec = .av1
+            default: return nil
+            }
+            let configuration = par.extradata.flatMap { extradata in
+                par.extradata_size > 0 ? Data(bytes: extradata, count: Int(par.extradata_size)) : nil
+            }
+            return HardwareDecodeCapabilityProbe.verdict(
+                codec: codec, configuration: configuration,
+                width: Int(par.width), height: Int(par.height)
+            )
+        }()
+
         return VideoTrackInfo(
             streamIndex: streamIndex,
             codecName: codecName(par.codec_id),
@@ -1253,8 +1280,10 @@ public enum SourceProbe {
             dolbyVision: dolbyVision,
             dynamicRange: dynamicRange,
             copyability: isVideoStreamCopyable(par.codec_id) && !interlacedVerdict
+                && hardwareDecode?.routesToSoftware != true
                 ? .streamCopy : .unsupported,
-            codedFieldOrder: VideoTrackInfo.CodedFieldOrder(par.field_order)
+            codedFieldOrder: VideoTrackInfo.CodedFieldOrder(par.field_order),
+            hardwareDecode: hardwareDecode
         )
     }
 
