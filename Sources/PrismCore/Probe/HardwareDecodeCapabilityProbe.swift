@@ -192,9 +192,12 @@ enum HardwareDecodeCapabilityProbe {
         // profile (see hevcSummary).
         let spsCount = Int(bytes[5] & 0x1F)
         guard spsCount > 0, skipParameterSets(count: spsCount), offset < bytes.count else { return nil }
+        // The record must carry at least one PPS too: without it the summary is
+        // the same as the whole record's (PPS are not in the cache key), so a
+        // damaged record would take — or plant — the real format's refusal.
         let ppsCount = Int(bytes[offset])
         offset += 1
-        guard skipParameterSets(count: ppsCount) else { return nil }
+        guard ppsCount > 0, skipParameterSets(count: ppsCount) else { return nil }
 
         guard ![66, 77, 88].contains(profile), offset < bytes.count else {
             return FormatSummary(profile: profile, chromaFormat: nil, lumaBitDepth: nil, chromaBitDepth: nil)

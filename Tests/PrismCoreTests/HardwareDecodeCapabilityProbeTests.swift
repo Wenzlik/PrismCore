@@ -232,6 +232,9 @@ struct HardwareDecodeCapabilityProbeTests {
             // avcC announcing one SPS of length 0, then the High10 4:2:0
             // extension: same key as the refused High10 record above.
             (.h264, [0x01, 110, 0x00, 0x1F, 0xFF, 0xE1, 0x00, 0x00, 0x00, 0xFD, 0xFA, 0xFA, 0x00]),
+            // High10 header and SPS, numOfPictureParameterSets = 0, then the
+            // same extension: same key as the refused High10 record above.
+            (.h264, Array(high10.prefix(12)) + [0x00] + Array(high10.suffix(4))),
             // High10 with numOfSequenceParameterSetExt = 1 but no entry after it.
             (.h264, Array(high10.dropLast(1)) + [0x01]),
             // High10 extension cut short: three, two and one bytes left.
