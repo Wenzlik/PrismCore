@@ -18,12 +18,15 @@ source-compatible.)
   Dolby Vision record (8.1, 8.4, Profile 5, a converted Profile 7), an access
   unit with no RPU now goes out with the last RPU written, exactly as it went
   out (after conversion; never re-converted or re-aligned), appended as the
-  last NAL (`DolbyVisionRPUCarryForward`). Nothing is carried before the first
+  last NAL (`DolbyVisionRPUCarryForward`) — length-prefixed (MP4, Matroska)
+  and Annex-B (MPEG-TS, which has no `hvcC`) alike. Nothing is carried before the first
   RPU; a re-anchor (and the re-open recovery through it) forgets it, an IRAP
   picture without an RPU ends the carry so metadata never crosses a cut, and
   a Profile 7 packet the converter could not rewrite ends it too. The count is
-  `runtime.dolbyVisionCarriedRPUs` in the diagnostic report. Synthetic tests
-  only; no device run yet.
+  `runtime.dolbyVisionCarriedRPUs` in the diagnostic report, published at the
+  tail cut too, so the last fragment counts and a clip shorter than one
+  segment does not report `nil` (the Profile 7 conversion stats now get the
+  same tail update). Synthetic tests only; no device run yet.
 
 ## [4.0.9] — 2026-11-25
 
