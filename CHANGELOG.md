@@ -59,6 +59,18 @@ of CPU per hour of 7.1 on an M2), and a listening test. The Atmos heights
 (7.1.4 through `HeightsBridge`), an HRTF choice and a level option are later
 phases.
 
+- **A killed or crashed session's work directory no longer stays in tmp.**
+  `stop()` was the only thing that removed `PrismCore-<UUID>`, so a process
+  ended by a kill, jetsam or crash left up to `segmentCacheBytes` (1 GiB by
+  default) behind until the OS reclaimed it. Each session now holds an
+  exclusive `flock` on a `.live` marker inside its directory for its whole
+  life — if the marker cannot be created or locked, the session initializer
+  throws (and removes the directory) rather than run unprotected — and
+  creating a session sweeps tmp in the background (`SessionDirectorySweeper`):
+  a `PrismCore-<UUID>` directory — never a symlink, never any other name —
+  older than an hour whose marker no running process holds is removed. At most once per ten minutes per process, and
+  only one process at a time (`PrismCore-sweep.lock`).
+
 ## [4.0.9] — 2026-11-25
 
 Source-compatible: retention anchored on the player's read front, per-path
