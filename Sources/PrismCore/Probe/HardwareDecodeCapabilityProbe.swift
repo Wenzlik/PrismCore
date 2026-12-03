@@ -223,19 +223,22 @@ enum HardwareDecodeCapabilityProbe {
     /// fixed offsets 16–18 of the 23-byte header.
     ///
     /// The parameter-set arrays after the header must be all there, with no
-    /// empty entries and a non-empty SPS among them. The cache is keyed by the header fields, so a record cut
-    /// short (or with no SPS for VideoToolbox to judge) that still parsed would
+    /// empty entries and a non-empty VPS, SPS and PPS among them. The cache is
+    /// keyed by the header fields, so a record cut short (or missing a
+    /// parameter set VideoToolbox needs to judge it) that still parsed would
     /// inherit the real format's cached refusal — or plant its own refusal for
     /// the real format — and corrupt extradata would force software where the
-    /// rule is to keep the native path when unsure.
+    /// rule is to keep the native path when unsure. Sets that arrive only in
+    /// band leave the record unclassified for the same reason.
     static func hevcSummary(_ bytes: [UInt8]) -> FormatSummary? {
         guard bytes.count >= 23, bytes[0] == 1 else { return nil }
         var offset = 23
-        var hasSPS = false
+        // VPS (32), SPS (33) and PPS (34) seen with at least one entry.
+        var parameterSets: Set<UInt8> = []
         for _ in 0..<Int(bytes[22]) {
             guard offset + 3 <= bytes.count else { return nil }
             let nalCount = Int(bytes[offset + 1]) << 8 | Int(bytes[offset + 2])
-            if bytes[offset] & 0x3F == 33, nalCount > 0 { hasSPS = true }
+            if nalCount > 0 { parameterSets.insert(bytes[offset] & 0x3F) }
             offset += 3
             for _ in 0..<nalCount {
                 guard offset + 2 <= bytes.count else { return nil }
@@ -246,7 +249,7 @@ enum HardwareDecodeCapabilityProbe {
                 offset += 2 + length
             }
         }
-        guard hasSPS, offset <= bytes.count else { return nil }
+        guard parameterSets.isSuperset(of: [32, 33, 34]), offset <= bytes.count else { return nil }
         let compatibility = (UInt32(bytes[2]) << 24) | (UInt32(bytes[3]) << 16)
             | (UInt32(bytes[4]) << 8) | UInt32(bytes[5])
         var profile = bytes[1] & 0x1F

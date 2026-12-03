@@ -205,7 +205,7 @@ struct HardwareDecodeCapabilityProbeTests {
         #expect(device.queries == 0)
     }
 
-    @Test("a record cut short or without an SPS never classifies, even against a filled cache")
+    @Test("a record cut short or missing a parameter set never classifies, even against a filled cache")
     func damagedRecordsStayUnclassified() {
         let cache = Probe.Cache()
         let refusing = Device(.rejected(status: -12906))
@@ -219,12 +219,21 @@ struct HardwareDecodeCapabilityProbeTests {
         var noSPS = Array(rext.prefix(23))
         noSPS[22] = 0x02
         noSPS += [0xA0, 0x00, 0x01, 0x00, 0x02, 0x40, 0x01, 0xA2, 0x00, 0x01, 0x00, 0x02, 0x44, 0x01]
+        // The PPS array (the last 7 bytes) dropped and numOfArrays lowered to
+        // match, so the array loop ends exactly at the end of the record.
+        var noPPS = Array(rext.dropLast(7))
+        noPPS[22] = 0x02
+        // Likewise without the VPS array: header, then the SPS and PPS arrays.
+        let noVPS = Array(rext.prefix(22)) + [0x02] + Array(rext.suffix(14))
         let damaged: [(Probe.Codec, [UInt8])] = [
             // The header alone, still announcing three arrays: same cache key
             // as the refused Rext record above, so a parse would take `.rejected`.
             (.hevc, Array(rext.prefix(23))),
             (.hevc, Array(rext.dropLast(1))),  // last PPS byte missing
             (.hevc, noSPS),
+            // Same key as the refused Rext record above, SPS intact.
+            (.hevc, noPPS),
+            (.hevc, noVPS),
             // An SPS array whose only entry is zero bytes long: same key as Rext.
             (.hevc, Array(rext.prefix(22)) + [0x01, 0xA1, 0x00, 0x01, 0x00, 0x00]),
             // avcC with zero SPS.
