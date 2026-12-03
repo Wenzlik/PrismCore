@@ -176,13 +176,17 @@ enum HardwareDecodeCapabilityProbe {
         guard bytes.count >= 7, bytes[0] == 1 else { return nil }
         let profile = bytes[1]
         var offset = 6
-        func skipParameterSets(count: Int) -> Bool {
+        func skipParameterSets(count: Int, nalType: UInt8) -> Bool {
             for _ in 0..<count {
                 guard offset + 2 <= bytes.count else { return false }
                 let length = Int(bytes[offset]) << 8 | Int(bytes[offset + 1])
                 // An empty entry is no parameter set at all; counting it would
                 // let a record with no SPS bytes pass as one that has an SPS.
-                guard length > 0 else { return false }
+                guard length > 0, offset + 2 + length <= bytes.count else { return false }
+                // Nor is an entry whose NAL header names another unit: a "SPS"
+                // that is really a PPS leaves nothing for VideoToolbox to judge
+                // and would still share the intact record's cache key.
+                guard bytes[offset + 2] & 0x1F == nalType else { return false }
                 offset += 2 + length
             }
             return offset <= bytes.count
@@ -191,13 +195,13 @@ enum HardwareDecodeCapabilityProbe {
         // its refusal would be cached for every real record of the same
         // profile (see hevcSummary).
         let spsCount = Int(bytes[5] & 0x1F)
-        guard spsCount > 0, skipParameterSets(count: spsCount), offset < bytes.count else { return nil }
+        guard spsCount > 0, skipParameterSets(count: spsCount, nalType: 7), offset < bytes.count else { return nil }
         // The record must carry at least one PPS too: without it the summary is
         // the same as the whole record's (PPS are not in the cache key), so a
         // damaged record would take — or plant — the real format's refusal.
         let ppsCount = Int(bytes[offset])
         offset += 1
-        guard ppsCount > 0, skipParameterSets(count: ppsCount) else { return nil }
+        guard ppsCount > 0, skipParameterSets(count: ppsCount, nalType: 8) else { return nil }
 
         guard ![66, 77, 88].contains(profile), offset < bytes.count else {
             return FormatSummary(profile: profile, chromaFormat: nil, lumaBitDepth: nil, chromaBitDepth: nil)
@@ -210,7 +214,7 @@ enum HardwareDecodeCapabilityProbe {
         guard offset + 4 <= bytes.count else { return nil }
         let spsExtCount = Int(bytes[offset + 3])
         offset += 4
-        guard skipParameterSets(count: spsExtCount) else { return nil }
+        guard skipParameterSets(count: spsExtCount, nalType: 13) else { return nil }
         return FormatSummary(
             profile: profile,
             chromaFormat: bytes[extensionStart] & 0x03,
@@ -238,7 +242,8 @@ enum HardwareDecodeCapabilityProbe {
         for _ in 0..<Int(bytes[22]) {
             guard offset + 3 <= bytes.count else { return nil }
             let nalCount = Int(bytes[offset + 1]) << 8 | Int(bytes[offset + 2])
-            if nalCount > 0 { parameterSets.insert(bytes[offset] & 0x3F) }
+            let arrayType = bytes[offset] & 0x3F
+            if nalCount > 0 { parameterSets.insert(arrayType) }
             offset += 3
             for _ in 0..<nalCount {
                 guard offset + 2 <= bytes.count else { return nil }
@@ -246,6 +251,13 @@ enum HardwareDecodeCapabilityProbe {
                 // A zero-length entry carries no NAL, so an SPS array made of
                 // one would otherwise count as an SPS VideoToolbox never sees.
                 guard length > 0 else { return nil }
+                // A VPS/SPS/PPS array entry must be that unit (two-byte NAL
+                // header, type in bits 1–6 of the first byte); an SPS array
+                // holding a PPS would count as an SPS VideoToolbox never sees.
+                if (32...34).contains(arrayType) {
+                    guard length >= 2, offset + 2 + length <= bytes.count,
+                          (bytes[offset + 2] >> 1) & 0x3F == arrayType else { return nil }
+                }
                 offset += 2 + length
             }
         }

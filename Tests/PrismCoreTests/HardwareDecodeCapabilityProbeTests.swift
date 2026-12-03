@@ -251,7 +251,13 @@ struct HardwareDecodeCapabilityProbeTests {
             (.h264, Array(high10.dropLast(2))),
             (.h264, Array(high10.dropLast(3))),
         ]
-        for (codec, bytes) in damaged {
+                var spsIsPPS = high10
+        spsIsPPS[8] = 0x68  // the SPS entry's NAL header names a PPS
+        var hevcSPSIsPPS = rext
+        hevcSPSIsPPS[35] = 0x44  // SPS array whose entry is a PPS
+        var mislabelled: [(Probe.Codec, [UInt8])] = [(.h264, spsIsPPS), (.hevc, hevcSPSIsPPS)]
+        mislabelled.insert(contentsOf: damaged, at: 0)
+        for (codec, bytes) in mislabelled {
             let result = verdict(codec, bytes, device: refusing, cache: cache)
             guard case .unclassified = result else {
                 Issue.record("\(codec) \(bytes): expected unclassified, got \(result)")
