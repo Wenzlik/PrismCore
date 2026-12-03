@@ -78,6 +78,7 @@ enum ProbeCommand {
             if let dv = video.dolbyVision { parts.append("Dolby Vision \(dv.profileName)") }
             if video.fieldOrder != .progressive { parts.append("field order \(video.fieldOrder.rawValue)") }
             parts.append(video.copyability.rawValue)
+            if case .software(let why)? = video.hardwareDecode { parts.append(why) }
             lines.append("video: " + parts.joined(separator: ", "))
         } else {
             lines.append("video: none")
