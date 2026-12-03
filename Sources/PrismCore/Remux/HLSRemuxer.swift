@@ -1240,7 +1240,7 @@ final class HLSRemuxer: @unchecked Sendable {
         let dolbyVisionCarryForward = DolbyVisionRPUCarryForward.forSession(
             declared: outputDolbyVision,
             stripsRecord: stripsDolbyVisionRecord,
-            isHEVC: videoTrack.hevcConfiguration != nil,
+            isHEVC: videoTrack.codecName == "hevc",
             lengthSize: videoTrack.nalUnitLengthSize
         )
 
