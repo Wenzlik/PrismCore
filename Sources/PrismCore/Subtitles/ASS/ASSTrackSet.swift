@@ -20,6 +20,8 @@ final class ASSTrackSet: @unchecked Sendable {
     /// Attachments actually loaded — within `LibassLibrary`'s per-file cap
     /// and per-source budget.
     let fontCount: Int
+    /// See `zeroDurationIsExplicit(in:)`.
+    private let zeroDurationIsExplicit: Bool
 
     init?(input: UnsafeMutablePointer<AVFormatContext>) {
         var assStreams: [Int32] = []
@@ -62,6 +64,62 @@ final class ASSTrackSet: @unchecked Sendable {
         }
         guard !built.isEmpty else { return nil }
         renderers = built
+        zeroDurationIsExplicit = Self.zeroDurationIsExplicit(in: input)
+    }
+
+    // MARK: Event length
+
+    /// Whether a subtitle packet duration of 0 from this demuxer is a
+    /// zero-length event rather than FFmpeg's usual "unknown". True for
+    /// Matroska only: there a subtitle's end lives nowhere but in its
+    /// block's BlockDuration, and the demuxer reports an explicit
+    /// BlockDuration 0 and a missing one alike as 0. A missing one is what
+    /// FFmpeg's own muxer writes for a packet of duration 0 (it writes the
+    /// element for every subtitle packet longer than that), and an ASS event
+    /// always has an End — so for ASS in Matroska, 0 means it ends where it
+    /// starts. Every other demuxer keeps 0 as unknown.
+    static func zeroDurationIsExplicit(in input: UnsafeMutablePointer<AVFormatContext>) -> Bool {
+        guard let name = input.pointee.iformat?.pointee.name else { return false }
+        return String(cString: name).split(separator: ",").contains("matroska")
+    }
+
+    /// How long one demuxed ASS/SSA event stands, in seconds, or `nil` when
+    /// it must not be shown at all. ASS has no "until the next event": an
+    /// event whose End is at or before its Start is a hidden helper line
+    /// (karaoke templates, timing markers) that no renderer draws. Given the
+    /// fallback length instead, it covered the dialogue after it for 3 s.
+    ///
+    /// In order: a payload that still carries its own Start and End (a full
+    /// `Dialogue:` line) decides by itself; a positive packet duration is
+    /// the event's; 0 where it is explicit (`zeroDurationIsExplicit(in:)`)
+    /// hides the event; anything else — 0 from another demuxer, negative,
+    /// `AV_NOPTS_VALUE` — is unknown and keeps the fallback, so a real line
+    /// with no known length still shows.
+    static func eventDuration(
+        payload: Data, packetDuration: Int64, tick: Double, zeroDurationIsExplicit: Bool
+    ) -> Double? {
+        if let timing = dialogueTiming(payload) {
+            guard timing.end > timing.start else { return nil }
+            return packetDuration > 0 ? Double(packetDuration) * tick : timing.end - timing.start
+        }
+        if packetDuration > 0 { return Double(packetDuration) * tick }
+        return packetDuration == 0 && zeroDurationIsExplicit ? nil : WebVTTRenditionWriter.fallbackCueSeconds
+    }
+
+    /// Start and End of a full `Dialogue: Layer,Start,End,…` line (`Marked=`
+    /// in SSA's first field changes nothing); `nil` for the Matroska form
+    /// (`ReadOrder,Layer,Style,…`), which carries no times.
+    static func dialogueTiming(_ payload: Data) -> (start: Double, end: Double)? {
+        // The times sit in the first few dozen bytes; a split character at
+        // the cut only touches the text field, which is never read here.
+        let head = String(decoding: payload.prefix(128), as: UTF8.self).drop { $0.isWhitespace }
+        guard head.hasPrefix("Dialogue:") else { return nil }
+        let fields = head.dropFirst("Dialogue:".count).split(separator: ",", maxSplits: 3, omittingEmptySubsequences: false)
+        guard fields.count == 4,
+              let start = TextSubtitleConverter.parseTimestamp(fields[1].trimmingCharacters(in: .whitespaces)),
+              let end = TextSubtitleConverter.parseTimestamp(fields[2].trimmingCharacters(in: .whitespaces))
+        else { return nil }
+        return (start, end)
     }
 
     /// Matroska tags fonts by MIME type, and real files use every spelling
@@ -90,12 +148,14 @@ final class ASSTrackSet: @unchecked Sendable {
               packet.pointee.pts != swift_AV_NOPTS_VALUE(),
               let data = packet.pointee.data, packet.pointee.size > 0 else { return }
         let tick = av_q2d(entry.timeBase)
-        let duration = packet.pointee.duration > 0
-            ? Double(packet.pointee.duration) * tick : WebVTTRenditionWriter.fallbackCueSeconds
-        entry.renderer.appendEvent(
-            Data(bytesNoCopy: data, count: Int(packet.pointee.size), deallocator: .none),
-            start: Double(packet.pointee.pts) * tick, duration: duration
-        )
+        let chunk = Data(bytesNoCopy: data, count: Int(packet.pointee.size), deallocator: .none)
+        // A zero-length event is never fed: with the fallback length it
+        // would stand over the next line (preroll re-reads come here too).
+        guard let duration = Self.eventDuration(
+            payload: chunk, packetDuration: packet.pointee.duration, tick: tick,
+            zeroDurationIsExplicit: zeroDurationIsExplicit
+        ) else { return }
+        entry.renderer.appendEvent(chunk, start: Double(packet.pointee.pts) * tick, duration: duration)
     }
 
     // MARK: Preroll — events already running at a seek target

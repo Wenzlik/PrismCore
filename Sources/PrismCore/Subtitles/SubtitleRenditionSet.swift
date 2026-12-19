@@ -86,6 +86,9 @@ final class SubtitleRenditionSet: @unchecked Sendable {
         var assHeader: ASSScriptHeader? = nil
         /// A tx3g track's sample description (default style, fonts), same reason.
         var movText: TextSubtitleConverter.MovTextDescription? = nil
+        /// `ASSTrackSet.zeroDurationIsExplicit(in:)` of the source; read
+        /// for ASS/SSA tracks only.
+        var zeroDurationIsExplicit = false
     }
 
     /// The pending-cue lifecycle of one OCR-fed bitmap rendition.
@@ -411,7 +414,8 @@ final class SubtitleRenditionSet: @unchecked Sendable {
                     converter: converter,
                     writer: writer,
                     assHeader: Self.assHeader(of: stream.pointee.codecpar),
-                    movText: Self.movTextDescription(of: stream.pointee.codecpar)
+                    movText: Self.movTextDescription(of: stream.pointee.codecpar),
+                    zeroDurationIsExplicit: ASSTrackSet.zeroDurationIsExplicit(in: input)
                 )
             )
             descriptions.append(
@@ -953,16 +957,27 @@ final class SubtitleRenditionSet: @unchecked Sendable {
                   let data = packet.pointee.data, packet.pointee.size > 0
             else { return }
             let payload = Data(bytes: data, count: Int(packet.pointee.size))
+            let tick = av_q2d(timeBase)
+            let duration: Double
+            if kind == .ass {
+                // A zero-length ASS event is hidden by definition; with the
+                // fallback length it covered the next line for 3 s.
+                guard let event = ASSTrackSet.eventDuration(
+                    payload: payload, packetDuration: packet.pointee.duration, tick: tick,
+                    zeroDurationIsExplicit: track.zeroDurationIsExplicit
+                ) else { return }
+                duration = event
+            } else {
+                duration = packet.pointee.duration > 0
+                    ? Double(packet.pointee.duration) * tick
+                    : WebVTTRenditionWriter.fallbackCueSeconds
+            }
             guard let converted = TextSubtitleConverter.convert(
                 payload, kind: kind, playResolution: playResolution, assHeader: track.assHeader,
                 movText: track.movText
             ) else { return }
 
-            let tick = av_q2d(timeBase)
             let start = Double(packet.pointee.pts) * tick
-            let duration = packet.pointee.duration > 0
-                ? Double(packet.pointee.duration) * tick
-                : WebVTTRenditionWriter.fallbackCueSeconds
             // A WebVTT track's own cue settings are the most faithful
             // placement there is; they outrank anything read off the payload.
             let sourceSettings = kind == .webvtt
