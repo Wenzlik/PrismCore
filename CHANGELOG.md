@@ -8,6 +8,15 @@ source-compatible.)
 
 ## [Unreleased]
 
+### Fixed
+
+- **Half-tagged SDR BT.709 video no longer plays washed out.** Encodes with
+  BT.709 primaries and/or matrix but an unspecified transfer now get
+  `AVCOL_TRC_BT709` (`HLSRemuxer.sdrTransfer`) in the served `colr` box and on
+  software-decoded pixel buffers, instead of letting the player pick its own
+  curve. HLG served as HLG, Dolby Vision, BT.601, BT.2020 and conflicting
+  tags are left untouched.
+
 ## [4.0.10] — 2026-12-03
 
 Source-compatible: an opt-in headphone virtual surround rendition

@@ -1856,7 +1856,14 @@ final class HLSRemuxer: @unchecked Sendable {
             let colour: (AVColorPrimaries, AVColorTransferCharacteristic, AVColorSpace, AVColorRange) =
                 outputDolbyVision?.isSingleLayerDVOnly == true
                     ? Self.profile5Colour(sourceRange: inPar.color_range)
-                    : (inPar.color_primaries, inPar.color_trc, inPar.color_space, inPar.color_range)
+                    : (inPar.color_primaries,
+                       // Print the transfer the sample entry actually gets.
+                       Self.sdrTransfer(
+                           primaries: inPar.color_primaries, transfer: inPar.color_trc,
+                           matrix: inPar.color_space, servesHLGTransfer: servesBroadcastHLG,
+                           dolbyVision: outputDolbyVision != nil
+                       ),
+                       inPar.color_space, inPar.color_range)
             var line = "dv-diag: profile=\(recordedDolbyVision.profileName) level=\(recordedDolbyVision.level)"
             if recordAudited {
                 // What the RPU said about a contradicted Profile 5 record, and
@@ -3366,6 +3373,16 @@ final class HLSRemuxer: @unchecked Sendable {
             par.pointee.color_space = colour.matrix
             par.pointee.color_range = colour.range
         }
+        // Half-tagged SDR BT.709 (typical of x264 Blu-ray encodes) leaves the
+        // transfer unspecified, movenc writes `nclx` with transfer 2, and
+        // AVPlayer picks its own curve — the picture comes out washed out.
+        par.pointee.color_trc = Self.sdrTransfer(
+            primaries: par.pointee.color_primaries,
+            transfer: par.pointee.color_trc,
+            matrix: par.pointee.color_space,
+            servesHLGTransfer: servesHLGTransfer,
+            dolbyVision: declaredDolbyVision != nil
+        )
 
         // `hvcC` → `hvc1`-correct form. Only HEVC has the problem (an `avcC`
         // carries no arrays to normalize), and `normalize` returns nil when the
@@ -3522,6 +3539,29 @@ final class HLSRemuxer: @unchecked Sendable {
             AVCOL_SPC_BT2020_NCL,
             sourceRange == AVCOL_RANGE_UNSPECIFIED ? AVCOL_RANGE_MPEG : sourceRange
         )
+    }
+
+    /// The transfer to serve: the source's own, except that a half-tagged SDR
+    /// BT.709 stream — BT.709 primaries and/or matrix, the other BT.709 or
+    /// unspecified, transfer unspecified — gets `AVCOL_TRC_BT709`.
+    ///
+    /// Without it movenc writes `nclx` transfer 2 and AVPlayer (or, on the
+    /// software path, the compositor) chooses its own curve, which shows the
+    /// picture visibly too bright. Never applied to HLG served as HLG or to
+    /// any Dolby Vision declaration (their transfer is set elsewhere), nor to
+    /// BT.601 / BT.2020 or conflicting tags: there BT.709 would be a guess.
+    static func sdrTransfer(
+        primaries: AVColorPrimaries,
+        transfer: AVColorTransferCharacteristic,
+        matrix: AVColorSpace,
+        servesHLGTransfer: Bool = false,
+        dolbyVision: Bool = false
+    ) -> AVColorTransferCharacteristic {
+        guard transfer == AVCOL_TRC_UNSPECIFIED, !servesHLGTransfer, !dolbyVision else { return transfer }
+        let primariesOK = primaries == AVCOL_PRI_BT709 || primaries == AVCOL_PRI_UNSPECIFIED
+        let matrixOK = matrix == AVCOL_SPC_BT709 || matrix == AVCOL_SPC_UNSPECIFIED
+        let anyBT709 = primaries == AVCOL_PRI_BT709 || matrix == AVCOL_SPC_BT709
+        return primariesOK && matrixOK && anyBT709 ? AVCOL_TRC_BT709 : transfer
     }
 
     /// The `colr` box movenc writes for these values, the way the `dv-diag`
