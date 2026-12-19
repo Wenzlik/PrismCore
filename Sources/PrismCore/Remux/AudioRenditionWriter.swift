@@ -94,6 +94,10 @@ final class AudioRenditionWriter {
     private var atmosSniffPacketsRead = 0
     /// Reports the settled question to the remux, once. Set by the remuxer.
     var onObjectAudioSettled: ((ObjectAudioFinding) -> Void)?
+    /// Whether AudioToolbox plays this track's JOC as silence — created only
+    /// once the sniff found JOC, fed until the init is written, decided there
+    /// (`SilentJOCProbe`). `nil` for every other track, which is never decoded.
+    private var silentJOCProbe: SilentJOCProbe?
 
     static let initFileName = "init.mp4"
 
@@ -490,6 +494,12 @@ final class AudioRenditionWriter {
         // whole per-packet cost of a boost level nobody selected.
         guard isProducing else { return }
         sniffAtmosIfNeeded(packet)
+        // Only until the init is written: after that the verdict can't change
+        // what the player was given.
+        if let silentJOCProbe, servedTimelineBase == nil,
+           let data = packet.pointee.data, packet.pointee.size > 0 {
+            silentJOCProbe.collect(UnsafeBufferPointer(start: data, count: Int(packet.pointee.size)))
+        }
         if let bridge {
             // Timestamps arrive in the source stream's base (the bridge's
             // decoder is configured for it) and come back out on the encoder's.
@@ -591,7 +601,17 @@ final class AudioRenditionWriter {
     private var servedTimelineBase: [Int: Int64]?
 
     /// Write the init segment the first time one is minted, adding the JOC
-    /// declaration the muxer omits.
+    /// declaration the muxer omits — unless `SilentJOCProbe` finds that
+    /// AudioToolbox decodes this stream as silence with it, in which case the
+    /// init declares the 5.1 core instead and the track reports
+    /// `ObjectAudioDelivery.notPreserved`.
+    ///
+    /// The master playlist was written before the first packet, so a JOC
+    /// rendition it declared stays `CHANNELS="16/JOC"`: the master is static
+    /// and may already be in the player. That attribute is a selection hint;
+    /// the `dec3` here is what engages the decoder, so it is the one that has
+    /// to tell the truth — and the API (`audioTrackDeliveries`) says what
+    /// actually plays.
     ///
     /// FFmpeg writes a `dec3` without the TS 103 420 extension even for a
     /// stream-copied Atmos track, and that omission is the difference between
@@ -604,9 +624,14 @@ final class AudioRenditionWriter {
     /// priming.
     private func writeInitSegment(_ initSegment: Data) throws {
         guard servedTimelineBase == nil else { return }
-        var bytes = atmosComplexityIndex.flatMap {
-            EAC3Configuration.patch(initSegment: initSegment, atmosComplexityIndex: $0)
-        } ?? initSegment
+        let served = SilentJOCProbe.servedInit(
+            initSegment, atmosComplexityIndex: atmosComplexityIndex, probe: silentJOCProbe,
+            label: "audio rendition \(directoryName) (#\(track.streamIndex))"
+        )
+        var bytes = served.bytes
+        if served.fellBackToCore {
+            onObjectAudio?(.notPreserved, "AudioToolbox decodes this E-AC-3 JOC as silence; serving the 5.1 core")
+        }
         // The muxer wrote the heights renderer's stand-in ALAC entry; the player gets `apac`.
         if rendersHeights, let heightsCookie {
             if let patched = APACSampleEntry.patch(
@@ -647,6 +672,9 @@ final class AudioRenditionWriter {
             in: UnsafeBufferPointer(start: data, count: Int(packet.pointee.size))
         ) {
             atmosComplexityIndex = index
+            if servedTimelineBase == nil {
+                silentJOCProbe = SilentJOCProbe(sampleRate: track.sampleRate, channelCount: track.channelCount)
+            }
             settleAtmos()
             return
         }

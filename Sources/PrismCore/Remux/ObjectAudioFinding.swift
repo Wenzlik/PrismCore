@@ -14,6 +14,11 @@ import Foundation
 /// walks the BSI to find the TS 103 420 `complexity_index_type_a`, because the
 /// `dec3` box the muxer writes needs that number. This publishes what that walk
 /// found, so a host can state what is playing instead of repeating the guess.
+///
+/// It describes the **source**, not what is served: a JOC track whose Atmos
+/// AudioToolbox renders as silence is served as its 5.1 core
+/// (`SilentJOCProbe`) and still reads `isObjectAudio` here. What reaches the
+/// player is `AudioTrackDelivery.objectAudio` (`.notPreserved` in that case).
 public struct ObjectAudioFinding: Sendable, Equatable {
 
     /// The source stream this describes.

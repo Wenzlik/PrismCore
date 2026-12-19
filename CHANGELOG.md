@@ -10,6 +10,16 @@ source-compatible.)
 
 ### Fixed
 
+- **Silent E-AC-3 JOC (Atmos).** Some stream-copied JOC tracks decode to
+  pure silence in AudioToolbox once `dec3` declares the TS 103 420
+  extension, while their 5.1 core is fine. A one-time probe per track (at
+  init-segment write, over at most 96 packets) decodes the same frames with
+  FFmpeg's `eac3` and with AudioToolbox; only when the core is audible and
+  AudioToolbox stays silent is the init served as plain 5.1 core (JOC
+  stripped from `dec3`) and the track reported as `objectAudio ==
+  .notPreserved`. A silent intro, or any AudioToolbox failure, keeps JOC.
+  Covers both audio renditions and muxed audio.
+
 - **Zero-length ASS/SSA events no longer cover the next line.** An event
   whose End is at or before its Start (karaoke templates, timing markers) is
   hidden by definition, but the libass feed (`ASSTrackSet.ingest`, preroll

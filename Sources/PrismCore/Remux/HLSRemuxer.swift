@@ -2144,6 +2144,10 @@ final class HLSRemuxer: @unchecked Sendable {
         /// and same meaning as the rendition writer's.
         var muxedAtmosPacketsRead = 0
         var muxedAtmosSettled = false
+        /// Whether AudioToolbox plays that JOC as silence (`SilentJOCProbe`):
+        /// built once the sniff finds JOC, fed until the init is written,
+        /// decided there — same rule as a rendition's.
+        var muxedSilentJOCProbe: SilentJOCProbe?
 
         // Sources whose VPS/SPS/PPS travel in band ship a 23-byte `hvcC` with no
         // arrays, and FFmpeg then writes an empty box — an `hvc1` entry promising
@@ -2191,12 +2195,21 @@ final class HLSRemuxer: @unchecked Sendable {
             // And the JOC declaration FFmpeg leaves out of `dec3` — the
             // difference between Atmos and plain DD+ at the speaker. Muxed shape
             // only; a rendition patches its own init segment.
-            if let index = muxedAtmosComplexityIndex,
-               let withAtmos = EAC3Configuration.patch(
-                   initSegment: bytes, atmosComplexityIndex: index
-               ) {
-                bytes = withAtmos
+            // Unless AudioToolbox decodes this stream as silence with it: then
+            // the 5.1 core (see `AudioRenditionWriter.writeInitSegment` on why
+            // the master's `CHANNELS` is left as written). The probe runs once —
+            // the init is written once.
+            if let muxedAtmosTrack {
+                let served = SilentJOCProbe.servedInit(
+                    bytes, atmosComplexityIndex: muxedAtmosComplexityIndex, probe: muxedSilentJOCProbe,
+                    label: "muxed audio (#\(muxedAtmosTrack.streamIndex))"
+                )
+                bytes = served.bytes
+                if served.fellBackToCore {
+                    audioDeliveryStore.noteRenderedObjectAudio(index: muxedAtmosTrack.streamIndex, .notPreserved)
+                }
             }
+            muxedSilentJOCProbe = nil
             try bytes.write(to: initURL, options: .atomic)
             servedTimelineBase = writer.timelineBases
         }
@@ -2815,6 +2828,11 @@ final class HLSRemuxer: @unchecked Sendable {
                     if muxedAtmosComplexityIndex != nil
                         || muxedAtmosPacketsRead >= Self.atmosSniffPacketBudget {
                         muxedAtmosSettled = true
+                        if muxedAtmosComplexityIndex != nil, servedTimelineBase == nil {
+                            muxedSilentJOCProbe = SilentJOCProbe(
+                                sampleRate: muxedAtmosTrack.sampleRate, channelCount: muxedAtmosTrack.channelCount
+                            )
+                        }
                         recordObjectAudio(
                             ObjectAudioFinding(
                                 streamIndex: muxedAtmosTrack.streamIndex,
@@ -2823,6 +2841,12 @@ final class HLSRemuxer: @unchecked Sendable {
                             )
                         )
                     }
+                }
+
+                // Until the init is written (`writeInitSegmentIfAbsent` drops it).
+                if let muxedSilentJOCProbe, let muxedAtmosTrack, streamIndex == muxedAtmosTrack.streamIndex,
+                   let data = packet.pointee.data, packet.pointee.size > 0 {
+                    muxedSilentJOCProbe.collect(UnsafeBufferPointer(start: data, count: Int(packet.pointee.size)))
                 }
 
                 try write(packet, to: mapped, from: sourceTimeBase, writer: writer)
