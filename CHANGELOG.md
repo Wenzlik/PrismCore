@@ -8,6 +8,12 @@ source-compatible.)
 
 ## [Unreleased]
 
+## [4.0.11] — 2026-12-19
+
+Source-compatible: BT.709 transfer is filled in for half-tagged SDR BT.709
+video, zero-length ASS/SSA events are skipped, and a silent E-AC-3 JOC track
+falls back to its 5.1 core.
+
 ### Fixed
 
 - **Silent E-AC-3 JOC (Atmos).** Some stream-copied JOC tracks decode to
@@ -4461,7 +4467,8 @@ HTTP server, with:
 - **Software path** — libavcodec into `AVSampleBufferDisplayLayer` for the video
   AVPlayer cannot decode at all.
 
-[Unreleased]: https://github.com/Wenzlik/PrismCore/compare/4.0.10...HEAD
+[Unreleased]: https://github.com/Wenzlik/PrismCore/compare/4.0.11...HEAD
+[4.0.11]: https://github.com/Wenzlik/PrismCore/compare/4.0.10...4.0.11
 [4.0.10]: https://github.com/Wenzlik/PrismCore/compare/4.0.9...4.0.10
 [4.0.9]: https://github.com/Wenzlik/PrismCore/compare/4.0.8...4.0.9
 [4.0.8]: https://github.com/Wenzlik/PrismCore/compare/4.0.7...4.0.8
