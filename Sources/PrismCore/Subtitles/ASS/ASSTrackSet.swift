@@ -80,7 +80,7 @@ final class ASSTrackSet: @unchecked Sendable {
     /// starts. Every other demuxer keeps 0 as unknown.
     static func zeroDurationIsExplicit(in input: UnsafeMutablePointer<AVFormatContext>) -> Bool {
         guard let name = input.pointee.iformat?.pointee.name else { return false }
-        return String(cString: name).split(separator: ",").contains("matroska")
+        return String(cString: name).split(separator: ",").contains { $0 == "matroska" }
     }
 
     /// How long one demuxed ASS/SSA event stands, in seconds, or `nil` when
