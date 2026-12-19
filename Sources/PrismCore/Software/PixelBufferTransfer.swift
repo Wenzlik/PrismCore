@@ -287,7 +287,14 @@ final class PixelBufferTransfer {
             break
         }
 
-        switch frame.pointee.color_trc {
+        // Same half-tagged BT.709 fallback as the remuxed path, so hardware
+        // and software playback of one file look the same.
+        let transfer = HLSRemuxer.sdrTransfer(
+            primaries: frame.pointee.color_primaries,
+            transfer: frame.pointee.color_trc,
+            matrix: frame.pointee.colorspace
+        )
+        switch transfer {
         case AVCOL_TRC_BT709, AVCOL_TRC_SMPTE170M:
             CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
         case AVCOL_TRC_SMPTE2084:
