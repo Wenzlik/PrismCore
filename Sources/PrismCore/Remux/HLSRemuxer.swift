@@ -1529,7 +1529,8 @@ final class HLSRemuxer: @unchecked Sendable {
                     // sent a `dvvC` box, whatever the manifest says — and a
                     // base layer presented alone must not be sent one at all.
                     stripDolbyVisionRecord: stripsDolbyVisionRecord,
-                    servesHLGTransfer: servesBroadcastHLG
+                    servesHLGTransfer: servesBroadcastHLG,
+                    servedRange: servedRange
                 )
                 // movenc takes the track timescale from the stream's time base.
                 if let videoGrid { outStream.pointee.time_base = videoGrid.outputTimeBase }
@@ -1856,7 +1857,15 @@ final class HLSRemuxer: @unchecked Sendable {
             let colour: (AVColorPrimaries, AVColorTransferCharacteristic, AVColorSpace, AVColorRange) =
                 outputDolbyVision?.isSingleLayerDVOnly == true
                     ? Self.profile5Colour(sourceRange: inPar.color_range)
-                    : (inPar.color_primaries, inPar.color_trc, inPar.color_space, inPar.color_range)
+                    : (inPar.color_primaries,
+                       // Print the transfer the sample entry actually gets.
+                       Self.sdrTransfer(
+                           primaries: inPar.color_primaries, transfer: inPar.color_trc,
+                           matrix: inPar.color_space, dynamicRange: servedRange,
+                           declaredDolbyVision: outputDolbyVision,
+                           stripsDolbyVisionRecord: stripsDolbyVisionRecord
+                       ),
+                       inPar.color_space, inPar.color_range)
             var line = "dv-diag: profile=\(recordedDolbyVision.profileName) level=\(recordedDolbyVision.level)"
             if recordAudited {
                 // What the RPU said about a contradicted Profile 5 record, and
@@ -3306,7 +3315,8 @@ final class HLSRemuxer: @unchecked Sendable {
         declaredDolbyVision: DolbyVisionConfiguration?,
         rewriteDolbyVisionRecord: Bool,
         stripDolbyVisionRecord: Bool,
-        servesHLGTransfer: Bool = false
+        servesHLGTransfer: Bool = false,
+        servedRange: DynamicRange
     ) throws {
         let inStream = input.pointee.streams[Int(videoIndex)]!
         try FFmpegError.check(
@@ -3366,6 +3376,17 @@ final class HLSRemuxer: @unchecked Sendable {
             par.pointee.color_space = colour.matrix
             par.pointee.color_range = colour.range
         }
+        // Half-tagged SDR BT.709 (typical of x264 Blu-ray encodes) leaves the
+        // transfer unspecified, movenc writes `nclx` with transfer 2, and
+        // AVPlayer picks its own curve — the picture comes out washed out.
+        par.pointee.color_trc = Self.sdrTransfer(
+            primaries: par.pointee.color_primaries,
+            transfer: par.pointee.color_trc,
+            matrix: par.pointee.color_space,
+            dynamicRange: servedRange,
+            declaredDolbyVision: declaredDolbyVision,
+            stripsDolbyVisionRecord: stripDolbyVisionRecord
+        )
 
         // `hvcC` → `hvc1`-correct form. Only HEVC has the problem (an `avcC`
         // carries no arrays to normalize), and `normalize` returns nil when the
@@ -3522,6 +3543,38 @@ final class HLSRemuxer: @unchecked Sendable {
             AVCOL_SPC_BT2020_NCL,
             sourceRange == AVCOL_RANGE_UNSPECIFIED ? AVCOL_RANGE_MPEG : sourceRange
         )
+    }
+
+    /// The transfer to serve: the source's own, except that a half-tagged SDR
+    /// BT.709 stream — BT.709 primaries and/or matrix, the other BT.709 or
+    /// unspecified, transfer unspecified — gets `AVCOL_TRC_BT709`.
+    ///
+    /// Without it movenc writes `nclx` transfer 2 and AVPlayer (or, on the
+    /// software path, the compositor) chooses its own curve, which shows the
+    /// picture visibly too bright. BT.601 / BT.2020 or conflicting tags are
+    /// left alone: there BT.709 would be a guess.
+    ///
+    /// The one place that decides *whether the output is SDR*: only a served
+    /// `VIDEO-RANGE=SDR` (`dynamicRange == .sdr`) that is not served as active
+    /// Dolby Vision. Judging "any DV declaration" instead was wrong both ways:
+    /// an 8.2 is declared but its record is stripped and it plays as plain SDR
+    /// `hvc1` (it needs the fill), while a base layer presented alone declares
+    /// nothing yet may be served as PQ (a BT.709 transfer would contradict the
+    /// manifest). HLG served as HLG is `.hlg` here too.
+    static func sdrTransfer(
+        primaries: AVColorPrimaries,
+        transfer: AVColorTransferCharacteristic,
+        matrix: AVColorSpace,
+        dynamicRange: DynamicRange = .sdr,
+        declaredDolbyVision: DolbyVisionConfiguration? = nil,
+        stripsDolbyVisionRecord: Bool = false
+    ) -> AVColorTransferCharacteristic {
+        let servesDolbyVision = declaredDolbyVision != nil && !stripsDolbyVisionRecord
+        guard transfer == AVCOL_TRC_UNSPECIFIED, dynamicRange == .sdr, !servesDolbyVision else { return transfer }
+        let primariesOK = primaries == AVCOL_PRI_BT709 || primaries == AVCOL_PRI_UNSPECIFIED
+        let matrixOK = matrix == AVCOL_SPC_BT709 || matrix == AVCOL_SPC_UNSPECIFIED
+        let anyBT709 = primaries == AVCOL_PRI_BT709 || matrix == AVCOL_SPC_BT709
+        return primariesOK && matrixOK && anyBT709 ? AVCOL_TRC_BT709 : transfer
     }
 
     /// The `colr` box movenc writes for these values, the way the `dv-diag`
