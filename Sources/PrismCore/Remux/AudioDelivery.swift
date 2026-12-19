@@ -48,6 +48,9 @@ public enum ObjectAudioDelivery: String, Sendable, Equatable {
     /// The served rendition carries the objects (`CHANNELS="16/JOC"`).
     case preserved
     /// The source carries objects; the served rendition is their channel bed.
+    /// Also a stream-copied E-AC-3 JOC track served as its 5.1 core because
+    /// AudioToolbox decodes its JOC as silence (`SilentJOCProbe`) — whatever
+    /// the master's `CHANNELS` said before that was known.
     case notPreserved
     /// TrueHD Atmos as 7.1.4, served as APAC: heights included — its objects
     /// rendered by their metadata, or (for metadata the renderer does not

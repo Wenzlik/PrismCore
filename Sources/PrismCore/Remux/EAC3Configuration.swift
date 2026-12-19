@@ -157,3 +157,53 @@ extension EAC3Configuration {
         return ISOBMFFPatch.replacePayload(at: location, in: data, with: grown)
     }
 }
+
+// MARK: - Withdrawing the declaration
+
+extension EAC3Configuration {
+
+    /// The `dec3` payload of a produced init segment — the bytes AudioToolbox
+    /// gets as its magic cookie when `SilentJOCProbe` puts it on trial.
+    static func dec3Payload(in initSegment: Data) -> [UInt8]? {
+        ISOBMFFPatch.locate("dec3", in: initSegment).map { [UInt8](initSegment.subdata(in: $0.payload)) }
+    }
+
+    /// Remove the TS 103 420 type-A (JOC) declaration from an init segment's
+    /// `dec3`, so it describes the plain E-AC-3 core — the fallback for a
+    /// stream AudioToolbox decodes as silence once JOC is declared
+    /// (`SilentJOCProbe`).
+    ///
+    /// `nil` when there is nothing to remove (no `dec3`, an unreadable one, or
+    /// one without the extension). The box is cut right after its last
+    /// substream description, which also drops any reserved tail: the
+    /// extension is the only thing that may follow, and a stale size anywhere
+    /// up the tree is handled by `ISOBMFFPatch`.
+    static func strippingAtmos(initSegment data: Data) -> Data? {
+        guard let location = ISOBMFFPatch.locate("dec3", in: data) else { return nil }
+        let payload = [UInt8](data.subdata(in: location.payload))
+        guard let coreLength = substreamsLength(dec3: payload),
+              payload.count >= coreLength + 2,
+              payload[coreLength] & 0x01 == 1                  // flag_ec3_extension_type_a
+        else { return nil }
+        return ISOBMFFPatch.replacePayload(at: location, in: data, with: Data(payload[..<coreLength]))
+    }
+
+    /// Bytes of `dec3` before the optional extension: the 16-bit header plus
+    /// every independent substream's description. Walked for all of them —
+    /// unlike `parse`, which reads the first — because cutting after the first
+    /// of two would corrupt the box rather than strip it. Each description is
+    /// 24 or 32 bits, so the result is always whole bytes.
+    private static func substreamsLength(dec3 payload: [UInt8]) -> Int? {
+        var reader = BitReader(payload)
+        guard reader.read(13) != nil, let substreamsMinusOne = reader.read(3) else { return nil }
+        var bits = 16
+        for _ in 0...substreamsMinusOne {
+            // fscod(2) bsid(5) reserved(1) asvc(1) bsmod(3) acmod(3) lfeon(1) reserved(3)
+            guard reader.read(19) != nil, let dependents = reader.read(4) else { return nil }
+            let tail = dependents == 0 ? 1 : 9           // reserved bit, or chan_loc
+            guard reader.read(tail) != nil else { return nil }
+            bits += 23 + tail
+        }
+        return bits / 8
+    }
+}
