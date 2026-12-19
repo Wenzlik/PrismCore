@@ -1529,7 +1529,8 @@ final class HLSRemuxer: @unchecked Sendable {
                     // sent a `dvvC` box, whatever the manifest says — and a
                     // base layer presented alone must not be sent one at all.
                     stripDolbyVisionRecord: stripsDolbyVisionRecord,
-                    servesHLGTransfer: servesBroadcastHLG
+                    servesHLGTransfer: servesBroadcastHLG,
+                    servedRange: servedRange
                 )
                 // movenc takes the track timescale from the stream's time base.
                 if let videoGrid { outStream.pointee.time_base = videoGrid.outputTimeBase }
@@ -1860,8 +1861,9 @@ final class HLSRemuxer: @unchecked Sendable {
                        // Print the transfer the sample entry actually gets.
                        Self.sdrTransfer(
                            primaries: inPar.color_primaries, transfer: inPar.color_trc,
-                           matrix: inPar.color_space, servesHLGTransfer: servesBroadcastHLG,
-                           dolbyVision: outputDolbyVision != nil
+                           matrix: inPar.color_space, dynamicRange: servedRange,
+                           declaredDolbyVision: outputDolbyVision,
+                           stripsDolbyVisionRecord: stripsDolbyVisionRecord
                        ),
                        inPar.color_space, inPar.color_range)
             var line = "dv-diag: profile=\(recordedDolbyVision.profileName) level=\(recordedDolbyVision.level)"
@@ -3313,7 +3315,8 @@ final class HLSRemuxer: @unchecked Sendable {
         declaredDolbyVision: DolbyVisionConfiguration?,
         rewriteDolbyVisionRecord: Bool,
         stripDolbyVisionRecord: Bool,
-        servesHLGTransfer: Bool = false
+        servesHLGTransfer: Bool = false,
+        servedRange: DynamicRange
     ) throws {
         let inStream = input.pointee.streams[Int(videoIndex)]!
         try FFmpegError.check(
@@ -3380,8 +3383,9 @@ final class HLSRemuxer: @unchecked Sendable {
             primaries: par.pointee.color_primaries,
             transfer: par.pointee.color_trc,
             matrix: par.pointee.color_space,
-            servesHLGTransfer: servesHLGTransfer,
-            dolbyVision: declaredDolbyVision != nil
+            dynamicRange: servedRange,
+            declaredDolbyVision: declaredDolbyVision,
+            stripsDolbyVisionRecord: stripDolbyVisionRecord
         )
 
         // `hvcC` → `hvc1`-correct form. Only HEVC has the problem (an `avcC`
@@ -3547,17 +3551,26 @@ final class HLSRemuxer: @unchecked Sendable {
     ///
     /// Without it movenc writes `nclx` transfer 2 and AVPlayer (or, on the
     /// software path, the compositor) chooses its own curve, which shows the
-    /// picture visibly too bright. Never applied to HLG served as HLG or to
-    /// any Dolby Vision declaration (their transfer is set elsewhere), nor to
-    /// BT.601 / BT.2020 or conflicting tags: there BT.709 would be a guess.
+    /// picture visibly too bright. BT.601 / BT.2020 or conflicting tags are
+    /// left alone: there BT.709 would be a guess.
+    ///
+    /// The one place that decides *whether the output is SDR*: only a served
+    /// `VIDEO-RANGE=SDR` (`dynamicRange == .sdr`) that is not served as active
+    /// Dolby Vision. Judging "any DV declaration" instead was wrong both ways:
+    /// an 8.2 is declared but its record is stripped and it plays as plain SDR
+    /// `hvc1` (it needs the fill), while a base layer presented alone declares
+    /// nothing yet may be served as PQ (a BT.709 transfer would contradict the
+    /// manifest). HLG served as HLG is `.hlg` here too.
     static func sdrTransfer(
         primaries: AVColorPrimaries,
         transfer: AVColorTransferCharacteristic,
         matrix: AVColorSpace,
-        servesHLGTransfer: Bool = false,
-        dolbyVision: Bool = false
+        dynamicRange: DynamicRange = .sdr,
+        declaredDolbyVision: DolbyVisionConfiguration? = nil,
+        stripsDolbyVisionRecord: Bool = false
     ) -> AVColorTransferCharacteristic {
-        guard transfer == AVCOL_TRC_UNSPECIFIED, !servesHLGTransfer, !dolbyVision else { return transfer }
+        let servesDolbyVision = declaredDolbyVision != nil && !stripsDolbyVisionRecord
+        guard transfer == AVCOL_TRC_UNSPECIFIED, dynamicRange == .sdr, !servesDolbyVision else { return transfer }
         let primariesOK = primaries == AVCOL_PRI_BT709 || primaries == AVCOL_PRI_UNSPECIFIED
         let matrixOK = matrix == AVCOL_SPC_BT709 || matrix == AVCOL_SPC_UNSPECIFIED
         let anyBT709 = primaries == AVCOL_PRI_BT709 || matrix == AVCOL_SPC_BT709

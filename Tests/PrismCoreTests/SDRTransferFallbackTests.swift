@@ -11,12 +11,21 @@ struct SDRTransferFallbackTests {
         _ primaries: AVColorPrimaries,
         _ trc: AVColorTransferCharacteristic,
         _ matrix: AVColorSpace,
-        hlg: Bool = false,
-        dolbyVision: Bool = false
+        range: DynamicRange = .sdr,
+        declared: DolbyVisionConfiguration? = nil,
+        strips: Bool = false
     ) -> AVColorTransferCharacteristic {
         HLSRemuxer.sdrTransfer(
             primaries: primaries, transfer: trc, matrix: matrix,
-            servesHLGTransfer: hlg, dolbyVision: dolbyVision
+            dynamicRange: range, declaredDolbyVision: declared, stripsDolbyVisionRecord: strips
+        )
+    }
+
+    private func dolbyVision(profile: UInt8, compat: UInt8) -> DolbyVisionConfiguration {
+        DolbyVisionConfiguration(
+            versionMajor: 1, versionMinor: 0, profile: profile, level: 6,
+            rpuPresent: true, enhancementLayerPresent: false,
+            baseLayerPresent: profile != 5, baseLayerSignalCompatibilityID: compat
         )
     }
 
@@ -40,14 +49,53 @@ struct SDRTransferFallbackTests {
         }
     }
 
-    @Test("HLG served as HLG and Dolby Vision are left alone")
-    func hlgAndDolbyVisionAreExcluded() {
-        #expect(transfer(AVCOL_PRI_BT709, AVCOL_TRC_UNSPECIFIED, AVCOL_SPC_BT709, hlg: true)
-            == AVCOL_TRC_UNSPECIFIED)
-        // P5 and P8.1 alike: any declared Dolby Vision configuration.
-        #expect(transfer(AVCOL_PRI_BT709, AVCOL_TRC_UNSPECIFIED, AVCOL_SPC_BT709, dolbyVision: true)
-            == AVCOL_TRC_UNSPECIFIED)
-        #expect(transfer(AVCOL_PRI_UNSPECIFIED, AVCOL_TRC_UNSPECIFIED, AVCOL_SPC_BT709, dolbyVision: true)
+    @Test("HLG and PQ output are left alone, with or without Dolby Vision")
+    func nonSDRRangeIsExcluded() {
+        // HLG served as HLG (broadcast SEI or 8.4) and PQ alike: a BT.709
+        // transfer would contradict the manifest's VIDEO-RANGE.
+        for range in [DynamicRange.hlg, .pq] {
+            #expect(transfer(AVCOL_PRI_BT709, AVCOL_TRC_UNSPECIFIED, AVCOL_SPC_BT709, range: range)
+                == AVCOL_TRC_UNSPECIFIED)
+        }
+    }
+
+    @Test("Dolby Vision served as Dolby Vision is left alone")
+    func activeDolbyVisionIsExcluded() {
+        // P5 and P8.1 kept on a DV display: the record decides the picture.
+        for dv in [dolbyVision(profile: 5, compat: 0), dolbyVision(profile: 8, compat: 1)] {
+            #expect(transfer(AVCOL_PRI_BT709, AVCOL_TRC_UNSPECIFIED, AVCOL_SPC_BT709, declared: dv)
+                == AVCOL_TRC_UNSPECIFIED)
+        }
+    }
+
+    @Test("Profile 8.2 with its record stripped is plain SDR and gets BT.709")
+    func profile82StrippedIsFilled() {
+        // Regression: "any DV declaration" used to exclude 8.2, which is
+        // declared but served as plain SDR `hvc1` without its record.
+        for dvDisplay in [false, true] {
+            let serving = HLSRemuxer.dolbyVisionServing(
+                source: dolbyVision(profile: 8, compat: 2), converting: false,
+                presentsBaseLayer: false, displayIsDolbyVisionCapable: dvDisplay
+            )
+            #expect(serving.declared != nil)
+            #expect(serving.stripsRecord)
+            #expect(transfer(AVCOL_PRI_BT709, AVCOL_TRC_UNSPECIFIED, AVCOL_SPC_BT709,
+                             declared: serving.declared, strips: serving.stripsRecord)
+                == AVCOL_TRC_BT709)
+        }
+    }
+
+    @Test("base layer presented alone as PQ does not get BT.709")
+    func baseLayerOnlyPQIsExcluded() {
+        // Regression: `baseLayerOnly` declares nothing, so "no DV declared"
+        // let a PQ-served base layer with a BT.709 VUI get a BT.709 `colr`.
+        let serving = HLSRemuxer.dolbyVisionServing(
+            source: dolbyVision(profile: 8, compat: 1), converting: false,
+            presentsBaseLayer: true, displayIsDolbyVisionCapable: false
+        )
+        #expect(serving.declared == nil)
+        #expect(transfer(AVCOL_PRI_BT709, AVCOL_TRC_UNSPECIFIED, AVCOL_SPC_BT709, range: .pq,
+                         declared: serving.declared, strips: serving.stripsRecord)
             == AVCOL_TRC_UNSPECIFIED)
     }
 
