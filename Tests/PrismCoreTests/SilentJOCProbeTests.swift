@@ -580,6 +580,9 @@ struct SilentJOCProbeTests {
 
     /// Up to `limit` packets as the copy loop would take them, and the result
     /// code that ended the run, if one did.
+    ///
+    /// Call it outside `#expect`: a closure is inferred `throws` before macros
+    /// expand, so a `try` found only inside one does not compile.
     private func take(
         _ lookahead: PacketLookahead, _ input: UnsafeMutablePointer<AVFormatContext>, limit: Int = .max
     ) throws -> (packets: [Seen], end: Int32?) {
@@ -645,7 +648,8 @@ struct SilentJOCProbeTests {
             try withFixture { input in
                 var cursor = 0
                 #expect(lookahead.nextPayload(ofStream: Self.audioStream, cursor: &cursor, from: input) == nil)
-                #expect(try take(lookahead, input).packets == plain)
+                let rest = try take(lookahead, input).packets
+                #expect(rest == plain)
             }
         }
         try withFixture { input in
@@ -654,7 +658,8 @@ struct SilentJOCProbeTests {
             var cursor = 0
             #expect(lookahead.nextPayload(ofStream: 99, cursor: &cursor, from: input) == nil)
             #expect(cursor == 10)
-            #expect(try take(lookahead, input).packets == plain)
+            let rest = try take(lookahead, input).packets
+            #expect(rest == plain)
         }
     }
 
@@ -715,7 +720,8 @@ struct SilentJOCProbeTests {
             #expect(cursor < plain.count)
             // The packet that found the disk missing is kept on top.
             #expect(lookahead.residentBytes < 4096 + 2 * largest)
-            #expect(try take(lookahead, input).packets == plain)
+            let rest = try take(lookahead, input).packets
+            #expect(rest == plain)
         }
     }
 
