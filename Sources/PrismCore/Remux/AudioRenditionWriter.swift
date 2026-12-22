@@ -98,6 +98,9 @@ final class AudioRenditionWriter {
     /// once the sniff found JOC, fed until the init is written, decided there
     /// (`SilentJOCProbe`). `nil` for every other track, which is never decoded.
     private var silentJOCProbe: SilentJOCProbe?
+    /// This track's packets past the ones written so far, for a probe the head
+    /// segment left undecided. Set by the remuxer, which owns the demuxer.
+    var silentJOCLookahead: SilentJOCProbe.Lookahead?
 
     static let initFileName = "init.mp4"
 
@@ -673,7 +676,9 @@ final class AudioRenditionWriter {
         ) {
             atmosComplexityIndex = index
             if servedTimelineBase == nil {
-                silentJOCProbe = SilentJOCProbe(sampleRate: track.sampleRate, channelCount: track.channelCount)
+                silentJOCProbe = SilentJOCProbe(
+                    sampleRate: track.sampleRate, channelCount: track.channelCount, lookahead: silentJOCLookahead
+                )
             }
             settleAtmos()
             return
