@@ -17,6 +17,14 @@ source-compatible.)
   back with the old offset. Every loopback response is now
   `Cache-Control: no-store`.
 
+- **A crashed session's segments are reclaimed after a minute, not an hour.**
+  The sweep waited an hour even when a directory's `.live` marker was
+  unlocked, which already proves its process is gone — so a relaunch right
+  after a crash or jetsam kept up to 1 GiB on disk. Such a directory now
+  needs to be only 60 s old (`markerGraceAge`), checked before the marker is
+  locked so a session still being created is never touched. Directories
+  without a marker keep the one-hour limit.
+
 ## [4.0.11] — 2026-12-19
 
 Source-compatible: BT.709 transfer is filled in for half-tagged SDR BT.709
