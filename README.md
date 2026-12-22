@@ -736,6 +736,7 @@ for await event in session.playbackEvents() {
     switch event {
     case .producerRecovered(let attempt, let cause): log("reconnected (\(attempt)/3) after \(cause)")
     case .producerFailed(let failure):               showError(failure)   // == session.remuxFailure
+    case .audioRenditionFailed(let stream, let name, _): switchAwayFrom(stream, name)
     default: break
     }
 }
@@ -744,6 +745,12 @@ for await event in session.playbackEvents() {
 `producerFailed` is sent exactly once per session that fails — mid-film or at
 startup, planned or sequential — and never for a `stop()`; `remuxFailure` is
 already set when it arrives. `prismcore-cli serve` prints both.
+
+`audioRenditionFailed` is about one audio track, not the session: its decoder
+or muxer failed, or it hit a thousand corrupt packets in a row. Video and the
+other tracks play on; the failed one stays off for the rest of the session and
+answers 404, so a host that has it selected should select another. Single
+corrupt packets are skipped and never reported this way.
 
 ## How it works
 
@@ -1418,7 +1425,9 @@ lists each source track, including an unavailable one. The host owns actual
 AVPlayer track selection. A `.bridged` route describes its constructed pipeline;
 its `bridge` counters show whether output has actually been produced. Zero
 output during priming is normal. A terminal, completely drained silent bridge
-raises `AudioBridgeFailure.producedNoAudio` through the session error path.
+fails that track with `AudioBridgeFailure.producedNoAudio`
+(`audioRenditionFailed`); only muxed audio that fails before its init segment
+is served still ends the session.
 The software pipeline exposes `.decoded` only after its decoder opens.
 Each entry's `objectAudio` says what became of Dolby Atmos on that track.
 `.preserved` means the served bits carry the objects (stream-copied E-AC-3 +
