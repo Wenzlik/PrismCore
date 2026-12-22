@@ -107,7 +107,7 @@ struct SeekSteadyStateTests {
 
     // MARK: - F4 serve path
 
-    @Test("Init, media and vtt are immutable-cacheable; playlists never; bytes and length unchanged with the two-send response")
+    @Test("Nothing served is cacheable, playlist, init, media or vtt; bytes and length unchanged with the two-send response")
     func cacheHeadersAndTwoSends() async throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -132,17 +132,51 @@ struct SeekSteadyStateTests {
         let (mediaData, mediaResponse) = try await fetch("seg00000.m4s")
         #expect(mediaData == media)
         #expect(mediaResponse.value(forHTTPHeaderField: "Content-Length") == "\(media.count)")
-        #expect(mediaResponse.value(forHTTPHeaderField: "Cache-Control") == "max-age=86400, immutable")
+        #expect(mediaResponse.value(forHTTPHeaderField: "Cache-Control") == "no-store")
         let (_, initResponse) = try await fetch("init.mp4")
-        #expect(initResponse.value(forHTTPHeaderField: "Cache-Control") == "max-age=86400, immutable")
+        #expect(initResponse.value(forHTTPHeaderField: "Cache-Control") == "no-store")
         let (_, vttResponse) = try await fetch("seg00000.vtt")
-        #expect(vttResponse.value(forHTTPHeaderField: "Cache-Control") == "max-age=86400, immutable")
+        #expect(vttResponse.value(forHTTPHeaderField: "Cache-Control") == "no-store")
         // HEAD: header only, length of the body it would have sent.
         var head = URLRequest(url: base.appendingPathComponent("seg00000.m4s"))
         head.httpMethod = "HEAD"
         let (headBody, headResponse) = try await URLSession.uncached.data(for: head)
         #expect(headBody.isEmpty)
         #expect((headResponse as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Length") == "\(media.count)")
+    }
+
+    /// An audio-delay change re-produces a segment under the URL it already
+    /// had. Fetched through a session that HAS a cache, on purpose: with
+    /// `.uncached` this would pass whatever the server's headers said.
+    @Test("A segment rewritten under the same URL reaches a client that caches")
+    func cachingClientGetsTheRewrittenSegment() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let segment = root.appendingPathComponent("seg00000.m4s")
+        let oldBytes = Data(repeating: 0xAA, count: 4096)
+        let newBytes = Data(repeating: 0xBB, count: 4096)
+        try oldBytes.write(to: segment)
+
+        let server = LoopbackHTTPServer(root: root)
+        let base = try await server.start()
+        defer { Task { await server.stop() } }
+
+        let cache = URLCache(memoryCapacity: 16 << 20, diskCapacity: 0)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = cache
+        configuration.requestCachePolicy = .useProtocolCachePolicy
+        let client = URLSession(configuration: configuration)
+        defer { client.finishTasksAndInvalidate() }
+        let request = URLRequest(url: base.appendingPathComponent("seg00000.m4s"))
+
+        let (first, _) = try await client.data(for: request)
+        #expect(first == oldBytes)
+        // Atomic: the provider maps the file, so it is replaced, not
+        // overwritten under a response that may still hold the mapping.
+        try newBytes.write(to: segment, options: .atomic)
+        let (second, _) = try await client.data(for: request)
+        #expect(second == newBytes)
+        #expect(cache.cachedResponse(for: request) == nil)
     }
 
     // MARK: - F5 hot loop

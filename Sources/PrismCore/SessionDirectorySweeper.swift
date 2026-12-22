@@ -67,9 +67,14 @@ final class SessionDirectoryLease: Sendable {
 ///
 /// A directory is removed only when every check agrees it is abandoned: the
 /// exact name shape (so nothing else in tmp — another library's files, the
-/// sweep lock, a symlink — is ever touched), older than `maxAge` by both its
-/// own and its marker's mtime, absent from this process's registry, and its
-/// marker lockable — a marker someone else holds is a running session.
+/// sweep lock, a symlink — is ever touched), old enough by both its own and
+/// its marker's mtime, absent from this process's registry, and its marker
+/// lockable — a marker someone else holds is a running session.
+///
+/// "Old enough" depends on what else there is to go on. An unlocked marker
+/// already proves its owner is gone, so `markerGraceAge` only has to cover a
+/// session being created; without a marker, age is the only evidence and
+/// `maxAge` applies.
 final class SessionDirectorySweeper: Sendable {
     static let shared = SessionDirectorySweeper(root: FileManager.default.temporaryDirectory)
 
@@ -85,14 +90,19 @@ final class SessionDirectorySweeper: Sendable {
 
     let root: URL
     let maxAge: TimeInterval
+    let markerGraceAge: TimeInterval
     let minimumInterval: TimeInterval
     private let uptime: @Sendable () -> TimeInterval
     private let now: @Sendable () -> Date
     private let lastSweep = OSAllocatedUnfairLock<TimeInterval?>(initialState: nil)
 
     /// - Parameters:
-    ///   - maxAge: an hour — long past any startup, so a directory whose
-    ///     marker is not created yet is never mistaken for an orphan.
+    ///   - maxAge: for a directory without a marker. An hour — long past any
+    ///     startup, so a directory whose marker is not created yet is never
+    ///     mistaken for an orphan.
+    ///   - markerGraceAge: for a directory with one. A minute, not an hour: an
+    ///     app relaunched right after a crash or jetsam would otherwise carry
+    ///     up to 1 GiB of the dead session's segments next to its own.
     ///   - minimumInterval: ten minutes per process; a host opening sessions
     ///     back to back should not re-walk tmp each time.
     ///   - uptime: monotonic, so a wall-clock change cannot re-arm or stall
@@ -100,12 +110,14 @@ final class SessionDirectorySweeper: Sendable {
     init(
         root: URL,
         maxAge: TimeInterval = 3600,
+        markerGraceAge: TimeInterval = 60,
         minimumInterval: TimeInterval = 600,
         uptime: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.root = root
         self.maxAge = maxAge
+        self.markerGraceAge = markerGraceAge
         self.minimumInterval = minimumInterval
         self.uptime = uptime
         self.now = now
@@ -157,7 +169,12 @@ final class SessionDirectorySweeper: Sendable {
             if let marker = try? fileManager.attributesOfItem(atPath: markerPath) {
                 guard marker[.type] as? FileAttributeType == .typeRegular else { continue }
                 if let date = marker[.modificationDate] as? Date, date > newest { newest = date }
-                guard now().timeIntervalSince(newest) >= maxAge else { continue }
+                // Before the `flock`, never after: a new session creates its
+                // marker and locks it in two steps, and in between the marker
+                // is unlocked. Taking the lock there would fail that
+                // session's own `flock` — its initializer throws — and then
+                // delete its directory.
+                guard now().timeIntervalSince(newest) >= markerGraceAge else { continue }
                 markerFD = open(markerPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
                 guard markerFD >= 0 else { continue }
                 // Held by a running session, in this process or another.
