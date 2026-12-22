@@ -106,6 +106,10 @@ struct AudioClock: Equatable {
         self.pending = nil
     }
 
+    /// Source audio was lost: the next buffer takes its own source PTS,
+    /// however short the hole.
+    mutating func expectGap() { expectedSourceSample = nil }
+
     /// Drop the anchor. Called on flush (seek, stop, track change): the next
     /// buffer re-anchors on its own source PTS instead of continuing a count
     /// that belongs to the timeline we just left.

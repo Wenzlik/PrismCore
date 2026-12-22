@@ -103,8 +103,14 @@ final class MediaPlaylistWriter {
         try write(ended: true, playlistType: "VOD")
     }
 
+    /// Whether `finish()` ran. Remembered, because a sliding window still
+    /// rewrites a rendition that ended before the video did, and a playlist
+    /// that loses its `ENDLIST` reads as live again.
+    private var isFinished = false
+
     /// Append `EXT-X-ENDLIST`, flipping the event into a finished VOD.
     func finish() throws {
+        isFinished = true
         try write(ended: true)
     }
 
@@ -177,7 +183,7 @@ final class MediaPlaylistWriter {
         // window, so this is the O(window) work the append-only text exists
         // to avoid for an EVENT playlist that grows with the film.
         entriesText = entries.map { Self.entryText(duration: $0.duration, file: $0.file) }.joined()
-        try write(ended: false)
+        try write(ended: isFinished)
         return removed
     }
 

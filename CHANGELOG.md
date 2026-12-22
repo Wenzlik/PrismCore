@@ -8,6 +8,37 @@ source-compatible.)
 
 ## [Unreleased]
 
+Adds one `PlaybackEvent` case (`audioRenditionFailed`): a host that switches
+over the events without a `default` has to handle it.
+
+### Fixed
+
+- **A corrupt audio packet no longer ends the session.** `AudioBridge` threw
+  on the first DTS/AAC/… packet its decoder refused. A packet answered with
+  `AVERROR_INVALIDDATA` is now skipped, counted
+  (`AudioBridgeProgress.corruptPackets`) and logged at every doubling, and the
+  hole keeps its length, so later audio stays in sync. Past 1000 in a row the
+  track is given up.
+
+- **A failing audio rendition costs that rendition, not the session.** Any
+  error while feeding, cutting, re-anchoring, flushing or finishing one —
+  derived renditions included — disables it for good, answers its pending and
+  future segments at once instead of letting them wait, and is reported as
+  `PlaybackEvent.audioRenditionFailed`. Muxed audio is dropped the same way
+  once its init segment has been served.
+
+- **A corrupt packet no longer costs the software path its hardware decoder,
+  or playback.** `SoftwareVideoDecoder` and `SoftwareAudioDecoder` skip
+  refused packets, up to 300 (video) and 1000 (audio) in a row; hardware
+  decoding is given up only past that or on a real decoder error.
+
+- **`SoftwarePlaybackPipeline` survives a failed read.** It re-opens the
+  source and resumes at the playhead under the planned remux's policy (three
+  attempts a minute, 1/2/4 s apart) instead of going to `.failed`; `stop()`
+  interrupts it at any point. A read error some demuxers report as end of file
+  is no longer taken for the end of the film, and a `PrismCoreInput` factory
+  is now also used when the pipeline has to open a probed source again.
+
 ## [4.0.11] — 2026-12-19
 
 Source-compatible: BT.709 transfer is filled in for half-tagged SDR BT.709

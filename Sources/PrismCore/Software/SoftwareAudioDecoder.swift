@@ -166,19 +166,29 @@ final class SoftwareAudioDecoder {
 
     // MARK: - Decoding
 
+    private(set) var corruption = CorruptPacketRun(
+        label: "software audio decoder", limit: AudioBridge.corruptPacketLimit
+    )
+
+    /// A refused packet is a hole, not the end of playback
+    /// (`CorruptPacketRun`). The hole keeps its length: absorbed by the clock's
+    /// tolerance, each one would play everything after it early.
+    private func skipCorruptPacket(_ code: Int32, _ operation: String) throws {
+        try corruption.skip(code, operation)
+        clock.expectGap()
+    }
+
     /// Feed one packet, or `nil` to drain at EOF.
     func decode(_ packet: UnsafeMutablePointer<AVPacket>?, emit: Emit) throws {
         guard let context = codecContext else { return }
         let sendResult = avcodec_send_packet(context, packet)
         if sendResult < 0, sendResult != swift_AVERROR(EAGAIN), sendResult != swift_AVERROR_EOF() {
-            throw FFmpegError(code: sendResult, operation: "avcodec_send_packet(audio)")
+            try skipCorruptPacket(sendResult, "avcodec_send_packet(audio)")
         }
         try drain(emit: emit)
         if sendResult == swift_AVERROR(EAGAIN) {
-            try FFmpegError.check(
-                avcodec_send_packet(context, packet),
-                "avcodec_send_packet(audio, retry)"
-            )
+            let retried = avcodec_send_packet(context, packet)
+            if retried < 0 { try skipCorruptPacket(retried, "avcodec_send_packet(audio, retry)") }
             try drain(emit: emit)
         }
     }
@@ -198,6 +208,7 @@ final class SoftwareAudioDecoder {
             av_channel_layout_uninit(&resamplerInputLayout)
         }
         clock.reset()
+        corruption.endRun()
     }
 
     private func drain(emit: Emit) throws {
@@ -205,7 +216,11 @@ final class SoftwareAudioDecoder {
         while true {
             let result = avcodec_receive_frame(context, frame)
             if result == swift_AVERROR(EAGAIN) || result == swift_AVERROR_EOF() { return }
-            try FFmpegError.check(result, "avcodec_receive_frame(audio)")
+            if result < 0 {
+                try skipCorruptPacket(result, "avcodec_receive_frame(audio)")
+                continue
+            }
+            corruption.endRun()
             defer { av_frame_unref(frame) }
 
             try reconfigureResamplerIfNeeded(for: frame)

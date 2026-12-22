@@ -178,6 +178,8 @@ enum ServeCommand {
         case .originRecovered: return "origin recovered"
         case .producerRecovered(let attempt, let cause):
             return "producer recovered (attempt \(attempt)) from: \(cause)"
+        case .audioRenditionFailed(let streamIndex, let name, let cause):
+            return "audio track #\(streamIndex)\(name.map { " (\($0))" } ?? "") switched off: \(cause)"
         case .producerFailed(let failure):
             return "producer failed (\(failure.retryability)): \(failure)"
         case .segmentPlanAvailable(let segments):
