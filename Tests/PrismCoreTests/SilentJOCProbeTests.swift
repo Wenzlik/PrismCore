@@ -1,5 +1,7 @@
 import Testing
 import Foundation
+import Libavcodec
+import Libavformat
 @testable import PrismCore
 
 /// The silent-JOC probe: AudioToolbox renders some E-AC-3 JOC streams as
@@ -41,16 +43,24 @@ struct SilentJOCProbeTests {
         var coreBuilds = 0
         var appleBuilds = 0
         var cookie: [UInt8]?
+        /// Packets handed out past the collected ones.
+        var readAhead = 0
         var probe: SilentJOCProbe!
 
         init(
             core: [Float?], apple: [Float?], budget: Int = SilentJOCProbe.packetBudget,
-            coreFails: Bool = false, appleFails: Bool = false, appleFailsAt: Int? = nil
+            coreFails: Bool = false, appleFails: Bool = false, appleFailsAt: Int? = nil,
+            ahead: Int = 0
         ) {
             self.core = ScriptedDecoder(core)
             self.apple = ScriptedDecoder(apple, failAt: appleFailsAt)
             probe = SilentJOCProbe(
                 budget: budget,
+                lookahead: { [unowned self] in
+                    guard self.readAhead < ahead else { return nil }
+                    self.readAhead += 1
+                    return [0x0B, 0x77, 0xFF]
+                },
                 makeCore: { [unowned self] in
                     self.coreBuilds += 1
                     if coreFails { throw Boom() }
@@ -167,6 +177,128 @@ struct SilentJOCProbeTests {
         let apple: [Float?] = Array(repeating: 0, count: 6) + Array(repeating: Self.audible, count: n - 6)
         let harness = Harness(core: core, apple: apple)
         harness.feed(n)
+        #expect(harness.probe.decide(cookie: Self.cookie) == .keepJOC(.appleAudible))
+    }
+
+    // MARK: - Silent intros longer than the head segment
+
+    /// What a 2 s head segment hands the probe before the init is written.
+    private static let head = 62
+    /// Frames of 32 ms in `seconds`.
+    private static func frames(_ seconds: Double) -> Int { Int(seconds / 0.032) }
+
+    /// `seconds` of silence, then programme for as long as anyone reads.
+    private static func intro(_ seconds: Double, then peak: Float) -> [Float?] {
+        Array(repeating: 0, count: frames(seconds)) + Array(repeating: peak, count: 1000)
+    }
+
+    @Test("programme after a silent intro that AudioToolbox renders as silence falls back", arguments: [2.0, 5.0, 10.0, 15.0])
+    func silentIntroThenSilentAppleFallsBack(seconds: Double) {
+        let harness = Harness(
+            core: Self.intro(seconds, then: Self.audible), apple: Array(repeating: 0, count: 2000), ahead: 2000
+        )
+        harness.feed(Self.head)
+        #expect(harness.probe.decide(cookie: Self.cookie) == .fallbackToCore)
+        // Read exactly as far as the evidence, not to the cap.
+        #expect(harness.readAhead == Self.frames(seconds) + Self.required - Self.head)
+        #expect(harness.coreBuilds == 1 && harness.appleBuilds == 1, "one decoder pair across head and lookahead")
+    }
+
+    @Test("programme after a silent intro that AudioToolbox plays keeps JOC", arguments: [2.0, 5.0, 10.0, 15.0])
+    func silentIntroThenAudibleAppleKeepsJOC(seconds: Double) {
+        // AudioToolbox runs two packets behind the core.
+        let apple: [Float?] = [nil, nil] + Self.intro(seconds, then: Self.audible)
+        let harness = Harness(core: Self.intro(seconds, then: Self.audible), apple: apple, ahead: 2000)
+        harness.feed(Self.head)
+        #expect(harness.probe.decide(cookie: Self.cookie) == .keepJOC(.appleAudible))
+        #expect(harness.readAhead == Self.frames(seconds) + 3 - Self.head)
+    }
+
+    @Test("a source silent past the cap stays inconclusive, and the cap holds")
+    func silentSourceStopsAtTheCap() {
+        let silence: [Float?] = Array(repeating: 0, count: 2000)
+        let harness = Harness(core: silence, apple: silence, ahead: 2000)
+        harness.feed(Self.head)
+        #expect(harness.probe.decide(cookie: Self.cookie) == .keepJOC(.inconclusive))
+        #expect(harness.readAhead == SilentJOCProbe.packetBudget - Self.head)
+        #expect(harness.apple.calls == SilentJOCProbe.packetBudget)
+        // Cached: the next cut neither reads nor decodes again.
+        #expect(harness.probe.decide(cookie: Self.cookie) == .keepJOC(.inconclusive))
+        #expect(harness.readAhead == SilentJOCProbe.packetBudget - Self.head)
+        #expect(harness.appleBuilds == 1)
+    }
+
+    @Test("a source that ends (or runs out of budget) before the programme stays inconclusive")
+    func lookaheadRunningDry() {
+        let harness = Harness(
+            core: Self.intro(5, then: Self.audible), apple: Array(repeating: 0, count: 2000), ahead: 20
+        )
+        harness.feed(Self.head)
+        #expect(harness.probe.decide(cookie: Self.cookie) == .keepJOC(.inconclusive))
+        #expect(harness.readAhead == 20)
+    }
+
+    @Test("a track the head segment settles reads nothing ahead", arguments: [Float(0), 0.25])
+    func audibleHeadReadsNothingAhead(applePeak: Float) {
+        let harness = Harness(
+            core: Array(repeating: Self.audible, count: 2000), apple: Array(repeating: applePeak, count: 2000), ahead: 2000
+        )
+        harness.feed(Self.head)
+        let expected: SilentJOCProbe.Verdict = applePeak == 0 ? .fallbackToCore : .keepJOC(.appleAudible)
+        #expect(harness.probe.decide(cookie: Self.cookie) == expected)
+        #expect(harness.readAhead == 0)
+    }
+
+    @Test("a decoder that cannot be built reads nothing ahead")
+    func failedDecodersReadNothingAhead() {
+        let cases: [(coreFails: Bool, reason: SilentJOCProbe.Reason)] = [(true, .coreFailed), (false, .appleFailed)]
+        for (coreFails, reason) in cases {
+            let harness = Harness(
+                core: Self.intro(5, then: Self.audible), apple: Array(repeating: 0, count: 2000),
+                coreFails: coreFails, appleFails: !coreFails, ahead: 2000
+            )
+            harness.feed(Self.head)
+            #expect(harness.probe.decide(cookie: Self.cookie) == .keepJOC(reason))
+            #expect(harness.readAhead == 0)
+        }
+    }
+
+    @Test("AudioToolbox erroring in the lookahead keeps JOC and stops reading")
+    func appleErrorInLookahead() {
+        let harness = Harness(
+            core: Self.intro(5, then: Self.audible), apple: Array(repeating: 0, count: 2000),
+            appleFailsAt: Self.head + 10, ahead: 2000
+        )
+        harness.feed(Self.head)
+        #expect(harness.probe.decide(cookie: Self.cookie) == .keepJOC(.appleFailed))
+        #expect(harness.readAhead == 11)
+    }
+
+    @Test("a programme AudioToolbox never answers is not chased to the cap")
+    func unansweredProgrammeStopsEarly() {
+        // Audible from the start, no PCM ever: the head already is ~1 s of it.
+        let audible = Harness(core: Array(repeating: Self.audible, count: 2000), apple: [], ahead: 2000)
+        audible.feed(Self.head)
+        #expect(audible.probe.decide(cookie: Self.cookie) == .keepJOC(.inconclusive))
+        #expect(audible.readAhead == 0)
+
+        let afterIntro = Harness(core: Self.intro(5, then: Self.audible), apple: [], ahead: 2000)
+        afterIntro.feed(Self.head)
+        #expect(afterIntro.probe.decide(cookie: Self.cookie) == .keepJOC(.inconclusive))
+        #expect(afterIntro.readAhead == Self.frames(5) + SilentJOCProbe.unansweredAudibleFrames - Self.head)
+    }
+
+    @Test("a slow fade-in AudioToolbox plays a few dB quieter is not its silence")
+    func quietAppleDuringFadeInIsNotSilence() {
+        // The core sits just over the audible line while AudioToolbox, alive
+        // but attenuated, is just under it; then the programme gets loud.
+        let fade = 20
+        let threshold = SilentJOCProbe.audibleThreshold
+        let core = Self.intro(5, then: threshold * 1.2)
+        let apple: [Float?] = Array(repeating: 0, count: Self.frames(5))
+            + Array(repeating: threshold * 0.7, count: fade) + Array(repeating: Self.audible, count: 1000)
+        let harness = Harness(core: core, apple: apple, ahead: 2000)
+        harness.feed(Self.head)
         #expect(harness.probe.decide(cookie: Self.cookie) == .keepJOC(.appleAudible))
     }
 
@@ -405,6 +537,142 @@ struct SilentJOCProbeTests {
         let served = SilentJOCProbe.servedInit(plain, atmosComplexityIndex: 16, probe: harness.probe, label: "test")
         #expect(served.fellBackToCore == false)
         #expect(try Self.declaredDEC3(in: served.bytes).declaresAtmos)
+    }
+
+    @Test("served init: a silent intro over a broken JOC decode serves the core")
+    func servedInitFallsBackAfterSilentIntro() throws {
+        let plain = Self.initSegment(dec3: Self.dec3())
+        let harness = Harness(
+            core: Self.intro(5, then: Self.audible), apple: Array(repeating: 0, count: 2000), ahead: 2000
+        )
+        harness.feed(Self.head)
+        let served = SilentJOCProbe.servedInit(plain, atmosComplexityIndex: 16, probe: harness.probe, label: "test")
+        #expect(served.fellBackToCore)
+        #expect(served.bytes == plain)
+    }
+
+    // MARK: - PacketLookahead: held packets reach the copy loop unchanged
+
+    /// What identifies a packet, payload included.
+    private struct Seen: Equatable {
+        let stream: Int32
+        let pts: Int64
+        let dts: Int64
+        let flags: Int32
+        let payload: [UInt8]
+    }
+
+    /// hevc_eac3.mkv: video on 0, E-AC-3 on 1.
+    private static let audioStream = 1
+
+    private func withFixture(_ body: (UnsafeMutablePointer<AVFormatContext>) throws -> Void) throws {
+        let url = try #require(
+            Bundle.module.url(forResource: "Fixtures/hevc_eac3.mkv", withExtension: nil)
+                ?? Bundle.module.url(forResource: "hevc_eac3.mkv", withExtension: nil, subdirectory: "Fixtures")
+        )
+        var input: UnsafeMutablePointer<AVFormatContext>?
+        try FFmpegError.check(avformat_open_input(&input, url.path, nil, nil), "avformat_open_input")
+        defer { avformat_close_input(&input) }
+        let context = try #require(input)
+        try FFmpegError.check(avformat_find_stream_info(context, nil), "avformat_find_stream_info")
+        try body(context)
+    }
+
+    /// Up to `limit` packets as the copy loop would take them, and the result
+    /// code that ended the run, if one did.
+    private func take(
+        _ lookahead: PacketLookahead, _ input: UnsafeMutablePointer<AVFormatContext>, limit: Int = .max
+    ) throws -> (packets: [Seen], end: Int32?) {
+        var owned = av_packet_alloc()
+        defer { av_packet_free(&owned) }
+        let packet = try #require(owned)
+        var seen: [Seen] = []
+        while seen.count < limit {
+            let read = lookahead.read(from: input, into: packet)
+            guard read.result >= 0 else { return (seen, read.result) }
+            seen.append(Seen(
+                stream: packet.pointee.stream_index, pts: packet.pointee.pts, dts: packet.pointee.dts,
+                flags: packet.pointee.flags,
+                payload: Array(UnsafeBufferPointer(start: packet.pointee.data, count: Int(packet.pointee.size)))
+            ))
+            av_packet_unref(packet)
+        }
+        return (seen, nil)
+    }
+
+    private func plainRead() throws -> [Seen] {
+        var all: [Seen] = []
+        try withFixture { input in
+            let run = try take(PacketLookahead(), input)
+            #expect(run.end == swift_AVERROR_EOF())
+            all = run.packets
+        }
+        try #require(all.count > 100)
+        return all
+    }
+
+    @Test("looking ahead neither loses, repeats nor reorders a packet, and EOF arrives in its place")
+    func lookaheadPreservesTheStream() throws {
+        let plain = try plainRead()
+        try withFixture { input in
+            let lookahead = PacketLookahead()
+            let head = try take(lookahead, input, limit: 20).packets
+            var cursor = 0
+            var ahead: [[UInt8]] = []
+            while let payload = lookahead.nextPayload(ofStream: Self.audioStream, cursor: &cursor, from: input) {
+                ahead.append(payload)
+            }
+            let later = Array(plain.dropFirst(20))
+            #expect(ahead == later.filter { $0.stream == 1 }.map(\.payload))
+            // A second track's probe walks the same held packets, read once.
+            var other = 0
+            let firstVideo = lookahead.nextPayload(ofStream: 0, cursor: &other, from: input)
+            #expect(firstVideo == later.first(where: { $0.stream == 0 })?.payload)
+            let rest = try take(lookahead, input)
+            #expect(head + rest.packets == plain)
+            #expect(rest.end == swift_AVERROR_EOF())
+        }
+    }
+
+    @Test("every budget, and a cancel, stops the reading without costing a packet")
+    func lookaheadBudgets() throws {
+        let plain = try plainRead()
+        let stopped: [PacketLookahead] = [
+            PacketLookahead(byteBudget: 0), PacketLookahead(packetBudget: 0),
+            PacketLookahead(timeBudget: .zero), PacketLookahead(isCancelled: { true }),
+        ]
+        for lookahead in stopped {
+            try withFixture { input in
+                var cursor = 0
+                #expect(lookahead.nextPayload(ofStream: Self.audioStream, cursor: &cursor, from: input) == nil)
+                #expect(try take(lookahead, input).packets == plain)
+            }
+        }
+        try withFixture { input in
+            // Asks for a stream that does not exist, so only the budget ends it.
+            let lookahead = PacketLookahead(packetBudget: 10)
+            var cursor = 0
+            #expect(lookahead.nextPayload(ofStream: 99, cursor: &cursor, from: input) == nil)
+            #expect(cursor == 10)
+            #expect(try take(lookahead, input).packets == plain)
+        }
+    }
+
+    @Test("a seek after discard reads from the target, even once the lookahead met EOF")
+    func discardBeforeSeek() throws {
+        let plain = try plainRead()
+        try withFixture { input in
+            let lookahead = PacketLookahead()
+            var cursor = 0
+            while lookahead.nextPayload(ofStream: Self.audioStream, cursor: &cursor, from: input) != nil {}
+            lookahead.discard()
+            try FFmpegError.check(av_seek_frame(input, -1, 0, AVSEEK_FLAG_BACKWARD), "av_seek_frame")
+            var again = 0
+            let first = lookahead.nextPayload(ofStream: Self.audioStream, cursor: &again, from: input)
+            #expect(first == plain.first(where: { $0.stream == 1 })?.payload)
+            // Payloads only: libavformat derives the first DTS afresh after a seek.
+            #expect(try take(lookahead, input).packets.map(\.payload) == plain.map(\.payload))
+        }
     }
 
     // MARK: - The real reference decoder
