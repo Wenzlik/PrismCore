@@ -82,6 +82,13 @@ private func ffErrorTag(_ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8) -> Int32
     -(Int32(a) | (Int32(b) << 8) | (Int32(c) << 16) | (Int32(d) << 24))
 }
 
+/// `AVERROR_INVALIDDATA` — `FFERRTAG('I','N','D','A')`: a decoder or demuxer
+/// refusing the bytes it was given, as opposed to failing itself. What may be
+/// skipped because of it is `CorruptPacketRun`'s decision.
+func swift_AVERROR_INVALIDDATA() -> Int32 {
+    ffErrorTag(UInt8(ascii: "I"), UInt8(ascii: "N"), UInt8(ascii: "D"), UInt8(ascii: "A"))
+}
+
 /// The `AVERROR_HTTP_*` family. These are the only libavformat codes that
 /// report an origin's *status* rather than a symptom, which is what makes them
 /// worth reconstructing: without them an expired token and a truncated file

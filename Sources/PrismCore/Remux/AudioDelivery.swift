@@ -13,6 +13,8 @@ public struct AudioBridgeProgress: Sendable, Equatable {
     public internal(set) var resampledSamples = 0
     public internal(set) var outputPackets = 0
     public internal(set) var encoderFrameSamples = 0
+    /// Source packets the decoder refused as corrupt and the bridge skipped.
+    public internal(set) var corruptPackets = 0
     public var awaitingFirstOutput: Bool { inputPackets > 0 && outputPackets == 0 }
 }
 
