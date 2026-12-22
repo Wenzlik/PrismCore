@@ -8,6 +8,17 @@ source-compatible.)
 
 ## [Unreleased]
 
+### Fixed
+
+- **An expired redirect target no longer ends playback.** With coordinated
+  HTTP, `HTTPRangeInput` kept only the address a redirect led to, so a
+  presigned CDN URL that expired after a long pause (401, 403, 404 or 410)
+  was reported as a permanent refusal. The reader now goes back to the
+  original URL with its original headers and follows the fresh redirect, at
+  most once per range fill. An original URL that refuses directly still
+  fails at once, and a new target must still match the file's length and
+  validator.
+
 ## [4.0.11] — 2026-12-19
 
 Source-compatible: BT.709 transfer is filled in for half-tagged SDR BT.709
