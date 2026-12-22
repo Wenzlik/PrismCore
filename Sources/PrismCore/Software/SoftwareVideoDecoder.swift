@@ -322,6 +322,37 @@ final class SoftwareVideoDecoder {
 
     // MARK: - Decoding
 
+    /// Refused packets in a row before the route — then, on the CPU, playback —
+    /// is given up. Longer than a keyframe interval usually gets (x264's
+    /// default is 250 frames), because one lost VP9 or AV1 packet has every
+    /// later one refused for a missing reference until the next keyframe:
+    /// anything shorter would let a single bad packet cost the hardware route.
+    static let corruptPacketLimit = 300
+    private(set) var corruption = CorruptPacketRun(
+        label: "software video decoder", limit: SoftwareVideoDecoder.corruptPacketLimit
+    )
+
+    /// The one place a failing decode call is judged. A refused packet is
+    /// skipped and the decoder kept — it says nothing about VideoToolbox, and
+    /// giving hardware up for it left a 4K film on the CPU from the first bad
+    /// block on. Anything else, or a run past the limit, costs the hardware
+    /// route if we are on it and throws if we are not.
+    ///
+    /// Returns `false` when the decoder was replaced: every pointer the caller
+    /// still holds to the old context is dead.
+    func continues(after code: Int32, _ operation: String) throws -> Bool {
+        do {
+            try corruption.skip(code, operation)
+            return true
+        } catch {
+            guard try recoverFromHardwareFailure() else { throw error }
+            // The CPU decoder gets a run of its own: opened mid-GOP, it
+            // refuses everything up to the next keyframe.
+            corruption.endRun()
+            return false
+        }
+    }
+
     /// Feed one packet, or `nil` to drain at EOF. Emits every frame the decoder
     /// completed, already stamped and wrapped.
     ///
@@ -332,17 +363,18 @@ final class SoftwareVideoDecoder {
         guard let context = codecContext else { return }
         let sendResult = avcodec_send_packet(context, packet)
         if sendResult < 0, sendResult != swift_AVERROR(EAGAIN), sendResult != swift_AVERROR_EOF() {
-            if try recoverFromHardwareFailure() { return }
-            throw FFmpegError(code: sendResult, operation: "avcodec_send_packet(video)")
+            guard try continues(after: sendResult, "avcodec_send_packet(video)") else { return }
         }
         try drain(emit: emit)
-        if sendResult == swift_AVERROR(EAGAIN) {
+        // Read again: the drain may have replaced a failed hardware decoder,
+        // and `context` is freed memory then.
+        if sendResult == swift_AVERROR(EAGAIN), let context = codecContext {
             // The decoder was holding output; the drain cleared it, so the
             // packet can be offered again.
-            try FFmpegError.check(
-                avcodec_send_packet(context, packet),
-                "avcodec_send_packet(video, retry)"
-            )
+            let retried = avcodec_send_packet(context, packet)
+            if retried < 0 {
+                guard try continues(after: retried, "avcodec_send_packet(video, retry)") else { return }
+            }
             try drain(emit: emit)
         }
     }
@@ -358,7 +390,9 @@ final class SoftwareVideoDecoder {
             eofSignalled = true
             let sendResult = avcodec_send_packet(context, nil)
             if sendResult < 0, sendResult != swift_AVERROR_EOF() {
-                throw FFmpegError(code: sendResult, operation: "avcodec_send_packet(video, EOF)")
+                // The drain starts decoding inside this call, so a damaged
+                // last picture surfaces here too.
+                guard try continues(after: sendResult, "avcodec_send_packet(video, EOF)") else { return false }
             }
         }
         let result = avcodec_receive_frame(context, frame)
@@ -368,9 +402,11 @@ final class SoftwareVideoDecoder {
         }
         if result == swift_AVERROR(EAGAIN) { return true }
         if result < 0 {
-            if try recoverFromHardwareFailure() { return false }
-            throw FFmpegError(code: result, operation: "avcodec_receive_frame(video, EOF)")
+            // Skipped: the frames behind it are still in there. Replaced: the
+            // new decoder never saw this tail.
+            return try continues(after: result, "avcodec_receive_frame(video, EOF)")
         }
+        corruption.endRun()
         defer { av_frame_unref(frame) }
         if wantsDeinterlace {
             try filterAndEmit(frame, emit: emit)
@@ -392,6 +428,7 @@ final class SoftwareVideoDecoder {
     func flushBuffers() {
         guard let context = codecContext else { return }
         avcodec_flush_buffers(context)
+        corruption.endRun()
         eofSignalled = false
         teardownFilterGraph()
     }
@@ -413,9 +450,10 @@ final class SoftwareVideoDecoder {
             }
             if result == swift_AVERROR(EAGAIN) { return }
             if result < 0 {
-                if try recoverFromHardwareFailure() { return }
-                throw FFmpegError(code: result, operation: "avcodec_receive_frame(video)")
+                guard try continues(after: result, "avcodec_receive_frame(video)") else { return }
+                continue
             }
+            corruption.endRun()
             defer { av_frame_unref(frame) }
             if wantsDeinterlace {
                 try filterAndEmit(frame, emit: emit)
