@@ -783,18 +783,20 @@ public actor LoopbackHTTPServer {
 
     // MARK: - Response framing
 
-    /// Playlists grow (EVENT) or are the truth of the moment — never cached.
-    /// Init segments, media segments and WebVTT segments are immutable for
-    /// the life of their URL: the init is written once ("first write wins",
-    /// see `HLSRemuxer.writeInitSegmentIfAbsent`), a re-produced media
-    /// segment is the same bytes at the same time span, and the session's
-    /// port dies with it — so AVPlayer may keep them rather than re-read and
-    /// re-copy them across a seek.
-    private static func commonHeaders(keepAlive: Bool, contentType: String? = nil) -> String {
-        let immutable = contentType.map { $0 != "application/vnd.apple.mpegurl" } ?? false
-        var headers = immutable
-            ? "Cache-Control: max-age=86400, immutable\r\n"
-            : "Cache-Control: no-store\r\n"
+    /// Nothing this server sends may be stored by an HTTP cache.
+    ///
+    /// Playlists grow. Media segments look immutable and are not: after
+    /// `PrismCoreSession.setAudioDelaySeconds` the same `segNNNNN.m4s` is
+    /// re-produced with the new offset. They used to go out as
+    /// `max-age=86400, immutable`, so a client's cache could answer a seek
+    /// back with the offset the viewer had just corrected away from, and no
+    /// invalidation on this side can reach that copy.
+    ///
+    /// One policy for every response, not a list of the mutable types: the
+    /// init and WebVTT segments are small enough that re-reading them costs
+    /// next to nothing, and a type missing from such a list fails silently.
+    private static func commonHeaders(keepAlive: Bool) -> String {
+        var headers = "Cache-Control: no-store\r\n"
         if keepAlive {
             headers += "Connection: keep-alive\r\n"
         } else {
@@ -811,7 +813,7 @@ public actor LoopbackHTTPServer {
         response += "Content-Type: \(contentType)\r\n"
         response += "Content-Length: \(bodyCount)\r\n"
         response += "Accept-Ranges: bytes\r\n"
-        response += commonHeaders(keepAlive: keepAlive, contentType: contentType)
+        response += commonHeaders(keepAlive: keepAlive)
         response += "\r\n"
         return Data(response.utf8)
     }
@@ -868,7 +870,7 @@ public actor LoopbackHTTPServer {
         response += "Content-Length: \(range.count)\r\n"
         response += "Content-Range: bytes \(range.lowerBound)-\(range.upperBound)/\(length)\r\n"
         response += "Accept-Ranges: bytes\r\n"
-        response += commonHeaders(keepAlive: keepAlive, contentType: contentType)
+        response += commonHeaders(keepAlive: keepAlive)
         response += "\r\n"
         return Data(response.utf8)
     }
@@ -930,7 +932,7 @@ public actor LoopbackHTTPServer {
         var response = "HTTP/1.1 200 OK\r\n"
         response += "Content-Type: \(contentType)\r\n"
         response += "Transfer-Encoding: chunked\r\n"
-        response += commonHeaders(keepAlive: keepAlive, contentType: contentType)
+        response += commonHeaders(keepAlive: keepAlive)
         response += "\r\n"
         return Data(response.utf8)
     }

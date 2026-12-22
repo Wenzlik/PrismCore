@@ -9,9 +9,9 @@ private struct FixedProvider: SegmentProvider {
     }
 }
 
-/// No cache between the tests and the server: the media responses are
-/// deliberately `immutable`, and a cached 200 would make a later "is this
-/// refused?" assertion pass for the wrong reason.
+/// No cache between the tests and the server: it sends `no-store`, but a
+/// cached 200 would make a later "is this refused?" assertion answer for the
+/// cache instead of the server, so these tests do not rely on that header.
 private func fetch(_ url: URL, token: String? = nil) async throws -> (Data, HTTPURLResponse) {
     var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
     if let token { request.setValue(token, forHTTPHeaderField: SessionAccessToken.headerName) }

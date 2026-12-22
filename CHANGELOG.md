@@ -8,6 +8,15 @@ source-compatible.)
 
 ## [Unreleased]
 
+### Fixed
+
+- **A caching client no longer replays segments from before an audio-delay
+  change.** After `setAudioDelaySeconds` the same segment URL serves new
+  bytes, but the loopback server sent every non-playlist response as
+  `max-age=86400, immutable`, so a client's HTTP cache could answer a seek
+  back with the old offset. Every loopback response is now
+  `Cache-Control: no-store`.
+
 ## [4.0.11] — 2026-12-19
 
 Source-compatible: BT.709 transfer is filled in for half-tagged SDR BT.709
