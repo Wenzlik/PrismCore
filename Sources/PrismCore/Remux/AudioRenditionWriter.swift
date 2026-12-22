@@ -144,6 +144,8 @@ final class AudioRenditionWriter {
     /// report — a field log has to show it happened.
     private var suspensions = 0
     private var resumptions = 0
+    /// Switched off after an error (`disable`). Terminal: nothing arms it again.
+    private var failed = false
     /// Segment fetches under this directory still waiting for their file,
     /// index → count (`beginWait`/`endWait`). Under `armLock` with `wanted`:
     /// a rendition somebody waits on is wanted by definition, and a re-arm
@@ -206,7 +208,7 @@ final class AudioRenditionWriter {
     func arm() -> Bool {
         guard isLazy || isSuspendable else { return false }
         return armLock.withLock {
-            if wanted { return false }
+            if wanted || failed { return false }
             wanted = true
             return dormant
         }
@@ -288,11 +290,47 @@ final class AudioRenditionWriter {
         return true
     }
 
+    /// Whether `disable` switched this rendition off.
+    var hasFailed: Bool { armLock.withLock { failed } }
+
+    /// Whether the player can have this rendition's init segment.
+    var hasServedInit: Bool { servedTimelineBase != nil }
+
+    /// Producer thread: stop this rendition for good after an error in it.
+    ///
+    /// From here on it is a dormant rendition that cannot be armed, so every
+    /// boundary and re-anchor still passes through it — its indexes stay
+    /// aligned and what it already wrote stays servable — while nothing in it
+    /// can fail again. `HLSRemuxer.run` is the only caller, and tells the
+    /// demand side and the host.
+    func disable() {
+        // Kept for a master that may still be rewritten (`suspendIfUnwanted`).
+        if let bridge {
+            negotiatedChannelCount = bridge.outputChannelCount
+            negotiatedCodecName = bridge.outputCodecName
+        }
+        close()
+        writer = FMP4SegmentWriter()
+        isProducing = false
+        silentSlots.removeAll()
+        armLock.withLock {
+            failed = true
+            wanted = false
+            dormant = true
+        }
+        // An EVENT playlist that only stops growing looks live, and AVPlayer
+        // polls a live playlist it is stuck on; one that ended just ends.
+        // Best effort: the rendition is lost either way.
+        if !plannedMode { try? playlist.finish() }
+    }
+
     /// Create the rendition's directory, its muxer and — for a bridged track —
     /// its encoder. Must run before the master playlist is written: a bridged
     /// rendition's declared codec and channel count come from the encoder that
     /// only exists after this call.
     func open(input: UnsafeMutablePointer<AVFormatContext>, restart: Bool = false) throws {
+        // Not even the probe bridge below: it is what may have failed.
+        if hasFailed { return }
         // Once: a re-anchor goes through `reanchor`, which keeps the directory
         // (and the bridge) and only rebuilds the muxer.
         if !directoryCreated {
@@ -448,6 +486,15 @@ final class AudioRenditionWriter {
     /// `segmentIndex`. The old muxer's partial fragment is abandoned — that
     /// segment gets reproduced if anything ever asks for it.
     func reanchor(input: UnsafeMutablePointer<AVFormatContext>, segmentIndex: Int, startSeconds: Double? = nil) throws {
+        // Before anything that can throw: a rendition that fails in here is
+        // disabled, and its boundaries keep passing from the new position.
+        self.segmentIndex = segmentIndex
+        pendingDuration = 0
+        // A held slot is "silence is coming", not "never coming": dropped
+        // unmarked, a fetch of it re-anchors production onto it.
+        silentSlots.removeAll()
+        lastBoundarySeconds = startSeconds
+        emittedSinceCut = false
         writer = FMP4SegmentWriter()
         // A re-anchor is a boundary too: a suspension asked for while the
         // producer was parked takes effect here instead of rebuilding a
@@ -479,13 +526,6 @@ final class AudioRenditionWriter {
             // its first segment a complete one.
             try open(input: input, restart: true)
         }
-        self.segmentIndex = segmentIndex
-        pendingDuration = 0
-        // A held slot is "silence is coming", not "never coming": dropped
-        // unmarked, a fetch of it re-anchors production onto it.
-        silentSlots.removeAll()
-        lastBoundarySeconds = startSeconds
-        emittedSinceCut = false
     }
 
     /// Push one source packet for this track through copy or bridge.

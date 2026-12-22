@@ -72,6 +72,16 @@ public enum PlaybackEvent: Sendable, Equatable {
     /// seek, so AVPlayer sees a slow segment rather than an error.
     case producerRecovered(attempt: Int, cause: PrismCoreError)
 
+    /// One audio track could not go on — a decoder that refuses everything it
+    /// is given, a muxer error — and was switched off. The picture and every
+    /// other track play on; this one answers 404 for everything it has not
+    /// produced yet, so a host that finds it selected should select another.
+    /// Sent once per rendition.
+    ///
+    /// `name` is the rendition's `NAME` in the master, `nil` when the audio is
+    /// muxed with the video and there is no other to select.
+    case audioRenditionFailed(streamIndex: Int, name: String?, cause: PrismCoreError)
+
     /// The producer stopped for good: `remuxFailure` is now set, to this
     /// same classification. Sent exactly once per session that fails, and
     /// never for a `stop()`. A failure during startup sends it too — `start()`
@@ -88,6 +98,8 @@ public enum PlaybackEvent: Sendable, Equatable {
         case let (.segmentPlanAvailable(l), .segmentPlanAvailable(r)): return l == r
         case let (.producerRecovered(la, lc), .producerRecovered(ra, rc)):
             return la == ra && lc.description == rc.description
+        case let (.audioRenditionFailed(li, ln, lc), .audioRenditionFailed(ri, rn, rc)):
+            return li == ri && ln == rn && lc.description == rc.description
         case let (.producerFailed(l), .producerFailed(r)): return l.description == r.description
         default: return false
         }

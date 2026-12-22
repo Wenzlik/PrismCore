@@ -167,7 +167,7 @@ final class HLSRemuxer: @unchecked Sendable {
     var lateIndexLoadThread: ProducerThread? { activeGuardLock.withLock { lateIndexLoader?.thread } }
 
     /// Where runtime events go (`.segmentPlanAvailable`, `.producerRecovered`,
-    /// `.producerFailed`). Written once by the
+    /// `.audioRenditionFailed`, `.producerFailed`). Written once by the
     /// session before the producer thread exists, like `onStartupPhase`.
     var events: PlaybackEventSink?
 
@@ -2214,6 +2214,95 @@ final class HLSRemuxer: @unchecked Sendable {
             servedTimelineBase = writer.timelineBases
         }
 
+        // MARK: Audio isolation
+
+        /// Source streams whose renditions left the master (`dropFromMaster`).
+        var streamsDroppedFromMaster: Set<Int32> = []
+
+        /// An audio track died before its init segment existed. `start()` is
+        /// still waiting for that init — an eager rendition's is part of the
+        /// readiness gate — so nobody has read the master yet, and it can be
+        /// told the truth: without the track, the next one is DEFAULT, and
+        /// with none left the variant plays silent. Left declared, the dead
+        /// DEFAULT would hold `start()` to its timeout.
+        ///
+        /// By stream, so the boost and headphone renditions derived from the
+        /// same broken packets go with it.
+        func dropFromMaster(stream: Int32) throws {
+            guard var variant = servedMasterVariant else { return }
+            streamsDroppedFromMaster.insert(stream)
+            let kept = renditions.filter { !streamsDroppedFromMaster.contains($0.route.index) }
+            variant.audioRenditions = kept.enumerated().map { ordinal, rendition in
+                rendition.rendition(groupID: Self.audioGroupID, isDefault: ordinal == 0)
+            }
+            renditionsLock.withLock {
+                storedAudioRenditionDirectories = kept.map { (name: $0.renditionName, directory: $0.directoryName) }
+            }
+            dialogueBoostLock.withLock {
+                storedDialogueBoostRenditions = kept.compactMap(\.dialogueBoostInfo)
+                storedHeadphoneRenditions = kept.compactMap(\.headphoneInfo)
+            }
+            try Data(try MasterPlaylistBuilder.build(variant).utf8).write(
+                to: outputDirectory.appendingPathComponent(Self.masterPlaylistFileName),
+                options: .atomic
+            )
+            servedMasterVariant = variant
+        }
+
+        func reportAudioFailure(_ error: any Error, stream: Int32, name: String?) {
+            let cause = PrismCoreError.classify(error)
+            PrismCoreLog.notice("audio track #\(stream) switched off, the rest plays on: \(cause)")
+            events?.yield(.audioRenditionFailed(streamIndex: Int(stream), name: name, cause: cause))
+            // Last, once every mark is in place: this is what wakes the
+            // fetches already waiting for a segment that is not coming.
+            landed?.broadcast()
+        }
+
+        /// The one place an audio rendition's error stops. **Every** call into
+        /// a rendition that can throw once production runs goes through here,
+        /// because an error that got past it ended the session: one track's
+        /// bad packet took the picture and every healthy track with it.
+        ///
+        /// Rethrows nothing of the rendition's. The only error out of here is
+        /// a master that could not be rewritten, which is the session's.
+        func isolating(_ rendition: AudioRenditionWriter, _ body: () throws -> Void) throws {
+            do {
+                try body()
+            } catch {
+                // Already off: all it can still fail at is closing its playlist.
+                guard !rendition.hasFailed else { return }
+                let stream = rendition.route.index
+                rendition.disable()
+                demand?.markUnproducible(directory: rendition.directoryName)
+                // A derived rendition (boost, headphones) shares its stream
+                // with the track itself, which is still being delivered.
+                if rendition.route.mode == .bridge || rendition.route.mode == .streamCopy {
+                    audioDeliveryStore.update(index: Int(stream), delivery: .unavailable)
+                }
+                if !rendition.isLazy, !rendition.hasServedInit { try dropFromMaster(stream: stream) }
+                reportAudioFailure(error, stream: stream, name: rendition.renditionName)
+            }
+        }
+
+        /// The same for the muxed shape's bridge, whose packets share the
+        /// video's muxer. Once the init is served its audio trak may simply
+        /// run dry, so the bridge goes and the next muxer is built without the
+        /// stream. Before that the error stays fatal: the pictures already in
+        /// the muxer cannot be given an init that no longer declares the
+        /// track, and an E-AC-3 entry without packets is a broken one.
+        func isolatingMuxedAudio(_ body: () throws -> Void) throws {
+            do {
+                try body()
+            } catch where servedTimelineBase != nil {
+                guard let stream = muxedBridgeIndex else { throw error }
+                muxedBridge?.close()
+                muxedBridge = nil
+                plan.removeAll { $0.inputIndex == stream }
+                audioDeliveryStore.update(index: Int(stream), delivery: .unavailable)
+                reportAudioFailure(error, stream: stream, name: nil)
+            }
+        }
+
         // Published at every cut — the regular ones AND the tail — so the
         // report counts what the last fragment carried, and a clip shorter
         // than the first boundary (which only ever cuts at the tail) does not
@@ -2272,9 +2361,11 @@ final class HLSRemuxer: @unchecked Sendable {
             var renditionBytes = 0
             let superseded = residentSegments.isSuperseded(index: segmentIndex - 1)
             for rendition in renditions {
-                renditionBytes += try rendition.cut(
-                    durationSeconds: duration, endSeconds: Double(endPTS) * tickSeconds, superseded: superseded
-                )
+                try isolating(rendition) {
+                    renditionBytes += try rendition.cut(
+                        durationSeconds: duration, endSeconds: Double(endPTS) * tickSeconds, superseded: superseded
+                    )
+                }
                 // The boundary is where a rendition the player left can stop
                 // whole: its last segment is on disk, nothing is half-muxed.
                 rendition.suspendIfUnwanted()
@@ -2363,7 +2454,7 @@ final class HLSRemuxer: @unchecked Sendable {
             // state is stale. Must happen before `writer.open` below — the
             // bridge's encoder parameters have to be on the output stream
             // before `avformat_write_header`, same as the initial build.
-            if let bridge = muxedBridge {
+            if let bridge = muxedBridge { try isolatingMuxedAudio {
                 if bridge.isDrained {
                     // Flushed at EOF: the encoder is in its terminal state
                     // and cannot be revived (see AudioBridge.reset's own
@@ -2393,7 +2484,7 @@ final class HLSRemuxer: @unchecked Sendable {
                 } else {
                     try bridge.reset()
                 }
-            }
+            } }
             writer = FMP4SegmentWriter()
             writer.audioDelaySeconds = audioDelaySeconds
             writer.timestampRepairs = timestampRepairLedger
@@ -2402,10 +2493,12 @@ final class HLSRemuxer: @unchecked Sendable {
             streamMap = writer.streamMap
             for rendition in renditions {
                 rendition.audioDelaySeconds = audioDelaySeconds
-                try rendition.reanchor(
-                    input: input, segmentIndex: anchor,
-                    startSeconds: anchor < plannedPlan.entries.count ? Double(plannedPlan.entries[anchor].startPTS) * tickSeconds : nil
-                )
+                try isolating(rendition) {
+                    try rendition.reanchor(
+                        input: input, segmentIndex: anchor,
+                        startSeconds: anchor < plannedPlan.entries.count ? Double(plannedPlan.entries[anchor].startPTS) * tickSeconds : nil
+                    )
+                }
             }
             if adoptedDelay != nil {
                 // Every segment already on disk was muxed with the PREVIOUS
@@ -2785,7 +2878,9 @@ final class HLSRemuxer: @unchecked Sendable {
 
                 if let sharers = renditionsByInputIndex[streamIndex] {
                     if sharers.count == 1 {
-                        try sharers[0].write(packet, sourceTimeBase: sourceTimeBase)
+                        try isolating(sharers[0]) {
+                            try sharers[0].write(packet, sourceTimeBase: sourceTimeBase)
+                        }
                     } else {
                         // Each writer gets its own reference: the stream-copy
                         // path rescales timestamps IN the packet, so a shared
@@ -2796,7 +2891,9 @@ final class HLSRemuxer: @unchecked Sendable {
                             var clone: UnsafeMutablePointer<AVPacket>? = av_packet_clone(packet)
                             guard let cloned = clone else { continue }
                             defer { av_packet_free(&clone) }
-                            try rendition.write(cloned, sourceTimeBase: sourceTimeBase)
+                            try isolating(rendition) {
+                                try rendition.write(cloned, sourceTimeBase: sourceTimeBase)
+                            }
                         }
                     }
                     continue
@@ -2804,12 +2901,17 @@ final class HLSRemuxer: @unchecked Sendable {
 
                 guard let mapped = streamMap[streamIndex] else { continue }
 
-                if let muxedBridge, Int32(streamIndex) == muxedBridgeIndex {
+                if Int32(streamIndex) == muxedBridgeIndex {
+                    // Switched off (`isolatingMuxedAudio`): its source packets
+                    // are not what the output stream declares.
+                    guard let muxedBridge else { continue }
                     // Timestamps on the way in stay in the source stream's time
                     // base — the bridge's decoder is configured for it — and come
                     // back out on the encoder's, so only one rescale is left.
-                    try muxedBridge.feed(packet) { encoded in
-                        try write(encoded, to: mapped, from: muxedBridge.timeBase, writer: writer)
+                    try isolatingMuxedAudio {
+                        try muxedBridge.feed(packet) { encoded in
+                            try write(encoded, to: mapped, from: muxedBridge.timeBase, writer: writer)
+                        }
                     }
                     continue
                 }
@@ -2860,14 +2962,18 @@ final class HLSRemuxer: @unchecked Sendable {
             // only add work; on EOF the tail is real audio the file has.
             if reachedEOF {
                 if let muxedBridge, let mapped = muxedBridgeIndex.flatMap({ streamMap[Int($0)] }) {
-                    try muxedBridge.flush { encoded in
-                        try write(encoded, to: mapped, from: muxedBridge.timeBase, writer: writer)
+                    try isolatingMuxedAudio {
+                        try muxedBridge.flush { encoded in
+                            try write(encoded, to: mapped, from: muxedBridge.timeBase, writer: writer)
+                        }
                     }
                 }
                 for rendition in renditions {
                     // An audio track shorter than the video gets silence to the video's end.
-                    try rendition.fillTail(untilSeconds: Double(lastVideoEndPTS ?? nextBoundaryPTS) * tickSeconds)
-                    try rendition.flushBridge()
+                    try isolating(rendition) {
+                        try rendition.fillTail(untilSeconds: Double(lastVideoEndPTS ?? nextBoundaryPTS) * tickSeconds)
+                        try rendition.flushBridge()
+                    }
                 }
             }
 
@@ -2922,7 +3028,9 @@ final class HLSRemuxer: @unchecked Sendable {
             }
             let tailSuperseded = tailIndex.map { residentSegments.isSuperseded(index: $0) } ?? false
             for rendition in renditions {
-                try rendition.finish(durationSeconds: finalDuration, endList: reachedEOF, superseded: tailSuperseded)
+                try isolating(rendition) {
+                    try rendition.finish(durationSeconds: finalDuration, endList: reachedEOF, superseded: tailSuperseded)
+                }
             }
             // Only now is the tail's whole cut on disk — the renditions'
             // files are written by `finish` above, after the variant's
