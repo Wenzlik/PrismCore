@@ -675,6 +675,169 @@ struct SilentJOCProbeTests {
         }
     }
 
+    // MARK: - PacketLookahead: past what memory may hold
+
+    @Test("payloads past the memory budget go to disk and come back unchanged", arguments: [0, 4096])
+    func lookaheadSpills(memoryBudget: Int) throws {
+        let plain = try plainRead()
+        let largest = try #require(plain.map(\.payload.count).max())
+        try withFixture { input in
+            let lookahead = PacketLookahead(memoryBudget: memoryBudget)
+            let head = try take(lookahead, input, limit: 20).packets
+            let later = Array(plain.dropFirst(20))
+            // Twice: a second track's probe reads the same spilled packets.
+            for _ in 0..<2 {
+                var cursor = 0
+                var ahead: [[UInt8]] = []
+                while let payload = lookahead.nextPayload(ofStream: Self.audioStream, cursor: &cursor, from: input) {
+                    ahead.append(payload)
+                }
+                #expect(ahead == later.filter { $0.stream == 1 }.map(\.payload))
+            }
+            #expect(lookahead.residentBytes < memoryBudget + largest)
+            let rest = try take(lookahead, input)
+            #expect(head + rest.packets == plain)
+            #expect(rest.end == swift_AVERROR_EOF())
+            #expect(lookahead.residentBytes == 0)
+        }
+    }
+
+    @Test("a disk that takes nothing ends the lookahead at the memory budget, without costing a packet")
+    func lookaheadWithoutDisk() throws {
+        let plain = try plainRead()
+        let largest = try #require(plain.map(\.payload.count).max())
+        try withFixture { input in
+            let lookahead = PacketLookahead(
+                memoryBudget: 4096, spillDirectory: URL(fileURLWithPath: "/nonexistent-\(UUID().uuidString)")
+            )
+            var cursor = 0
+            while lookahead.nextPayload(ofStream: Self.audioStream, cursor: &cursor, from: input) != nil {}
+            #expect(cursor < plain.count)
+            // The packet that found the disk missing is kept on top.
+            #expect(lookahead.residentBytes < 4096 + 2 * largest)
+            #expect(try take(lookahead, input).packets == plain)
+        }
+    }
+
+    /// The peak a packet of `writeRemux`'s audio stands for: its first byte.
+    private final class FirstByteDecoder: SilentJOCProbe.PeakDecoder {
+        func peak(of packet: UnsafeBufferPointer<UInt8>) throws -> Float? {
+            packet.first.map { Float($0) / 255 }
+        }
+    }
+
+    /// A Matroska file of 32 ms clusters, each one constant-bitrate video block
+    /// on stream 0 and one audio block on stream 1: zeros for `silence` seconds,
+    /// then 2 s of 0x40. The codecs are ones libavformat hands through unparsed;
+    /// `FirstByteDecoder` stands in for both E-AC-3 decoders.
+    private static func writeRemux(to url: URL, megabitsPerSecond: Int, silence: Double) throws {
+        func element(_ id: [UInt8], _ parts: Data...) -> Data {
+            let count = parts.reduce(0) { $0 + $1.count }
+            var bytes = Data(id)
+            bytes.append(0x01)   // the length follows in 7 bytes
+            for shift in stride(from: 48, through: 0, by: -8) { bytes.append(UInt8(truncatingIfNeeded: count >> shift)) }
+            for part in parts { bytes.append(part) }
+            return bytes
+        }
+        func number(_ id: [UInt8], _ value: Int) -> Data {
+            var body = Data()
+            for shift in stride(from: 24, through: 0, by: -8) { body.append(UInt8(truncatingIfNeeded: value >> shift)) }
+            return element(id, body)
+        }
+        func text(_ id: [UInt8], _ value: String) -> Data { element(id, Data(value.utf8)) }
+        /// A keyframe SimpleBlock at its cluster's own timestamp.
+        func block(track: UInt8, _ byte: UInt8, count: Int) -> Data {
+            element([0xA3], Data([0x80 | track, 0, 0, 0x80]), Data(repeating: byte, count: count))
+        }
+
+        let video = element(
+            [0xAE], number([0xD7], 1), number([0x73, 0xC5], 1), number([0x83], 1), text([0x86], "V_UNCOMPRESSED"),
+            element([0xE0], number([0xB0], 3840), number([0xBA], 2160))
+        )
+        let audio = element(
+            [0xAE], number([0xD7], 2), number([0x73, 0xC5], 2), number([0x83], 2), text([0x86], "A_PCM/INT/LIT"),
+            element([0xE1], number([0x9F], 1), number([0x62, 0x64], 16))
+        )
+        var header = element(
+            [0x1A, 0x45, 0xDF, 0xA3], text([0x42, 0x82], "matroska"), number([0x42, 0x87], 4), number([0x42, 0x85], 2)
+        )
+        // A segment of unknown length: it runs to the end of the file.
+        header.append(Data([0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]))
+        header.append(element([0x15, 0x49, 0xA9, 0x66], number([0x2A, 0xD7, 0xB1], 1_000_000)))
+        header.append(element([0x16, 0x54, 0xAE, 0x6B], video, audio))
+
+        try header.write(to: url)
+        let file = try FileHandle(forWritingTo: url)
+        defer { try? file.close() }
+        try file.seekToEnd()
+        let silent = frames(silence)
+        let videoBytes = megabitsPerSecond * 4000   // 32 ms of it
+        for index in 0..<(silent + frames(2)) {
+            try autoreleasepool {
+                let cluster = element(
+                    [0x1F, 0x43, 0xB6, 0x75], number([0xE7], index * 32),
+                    block(track: 1, UInt8(truncatingIfNeeded: index), count: videoBytes),
+                    block(track: 2, index < silent ? 0 : 0x40, count: 64)
+                )
+                try file.write(contentsOf: cluster)
+            }
+        }
+    }
+
+    /// The scripted tests above hand the probe packets from nowhere; here they
+    /// come through the real lookahead at its production byte budgets. With 64 MiB
+    /// for everything, video included, it stopped ~9 s in, still in the silence,
+    /// and the film played mute to its end.
+    @Test("a silent intro under full-bitrate UHD video is seen past", arguments: [(60, 12.0), (80, 15.0)])
+    func silentIntroUnderFullBitrateVideo(megabitsPerSecond: Int, seconds: Double) throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("lookahead-\(UUID().uuidString).mkv")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Self.writeRemux(to: url, megabitsPerSecond: megabitsPerSecond, silence: seconds)
+
+        var opened: UnsafeMutablePointer<AVFormatContext>?
+        try FFmpegError.check(avformat_open_input(&opened, url.path, nil, nil), "avformat_open_input")
+        defer { avformat_close_input(&opened) }
+        let input = try #require(opened)
+        var owned = av_packet_alloc()
+        defer { av_packet_free(&owned) }
+        let packet = try #require(owned)
+
+        // Bytes are what is on trial, so a slow test machine must not end it.
+        let lookahead = PacketLookahead(timeBudget: .seconds(120))
+        var cursor = 0
+        let probe = SilentJOCProbe(
+            lookahead: { lookahead.nextPayload(ofStream: 1, cursor: &cursor, from: input) },
+            makeCore: { FirstByteDecoder() },
+            makeApple: { _ in ScriptedDecoder(Array(repeating: 0, count: 2000)) }
+        )
+
+        /// The copy loop's next packet is the file's `index`th, payload intact.
+        func isNext(_ index: Int) -> Bool {
+            guard lookahead.read(from: input, into: packet).result >= 0 else { return false }
+            defer { av_packet_unref(packet) }
+            let frame = index / 2
+            let isVideo = index % 2 == 0
+            let sound: UInt8 = frame < Self.frames(seconds) ? 0 : 0x40
+            let byte = isVideo ? UInt8(truncatingIfNeeded: frame) : sound
+            let count = isVideo ? megabitsPerSecond * 4000 : 64
+            let expected = [UInt8](repeating: byte, count: count)
+            let payload = UnsafeBufferPointer(start: packet.pointee.data, count: Int(packet.pointee.size))
+            if !isVideo { probe.collect(payload) }
+            return Int(packet.pointee.stream_index) == index % 2 && packet.pointee.pts == Int64(frame * 32)
+                && payload.count == count && memcmp(payload.baseAddress, expected, count) == 0
+        }
+
+        let total = 2 * (Self.frames(seconds) + Self.frames(2))
+        let head = 2 * Self.head
+        let headIntact = (0..<head).allSatisfy(isNext)
+        #expect(headIntact)
+        #expect(probe.decide(cookie: Self.cookie) == .fallbackToCore)
+        // Everything read ahead still reaches the copy loop, in its place.
+        let restIntact = (head..<total).allSatisfy(isNext)
+        #expect(restIntact)
+        #expect(lookahead.read(from: input, into: packet).result < 0, "nothing past the last packet")
+    }
+
     // MARK: - The real reference decoder
 
     @Test("FFmpeg's eac3 decoder builds, and a non-frame is never audible")
