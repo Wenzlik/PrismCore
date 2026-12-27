@@ -67,7 +67,8 @@ public struct HDR10PlusFinding: Sendable, Equatable {
 
     /// Whether the scan moved the read position of the context it ran on.
     /// Only the two refusals leave it untouched; everything else read at least
-    /// one packet. An adopting producer keys its early rewind on this.
+    /// one packet. An adopting producer keys its early rewind on this
+    /// (`SourceInfo.needsRewindBeforeCaptionScout`).
     var consumedPackets: Bool {
         switch verdict {
         case .unknown(.codecNotScanned), .unknown(.unseekableInput): return false

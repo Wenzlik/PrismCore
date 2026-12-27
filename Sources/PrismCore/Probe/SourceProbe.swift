@@ -633,6 +633,20 @@ public struct SourceInfo: Sendable, Equatable {
     /// the display criteria reads it.
     public let hdr10Plus: HDR10PlusFinding?
 
+    /// Whether `describe` read packets to measure a frame rate the source does
+    /// not state, whether or not it found one.
+    var frameRateScanConsumedPackets = false
+
+    /// Whether the probe walked its context past the stretch captions are
+    /// scouted from: up to a scan's whole budget, or to EOF on a short source.
+    /// Every probe step that reads that far has to be named here; the adopting
+    /// remuxer rewinds before `ClosedCaptionScout` on this alone. The interlace
+    /// verification's dozen frames do not count: that is the window captions
+    /// have always been scouted from.
+    var needsRewindBeforeCaptionScout: Bool {
+        frameRateScanConsumedPackets || hdr10Plus?.consumedPackets == true
+    }
+
     /// Explicit so `subtitleTracks` (and later `chapters`, `hdr10Plus`) could
     /// be added without breaking callers that predate them.
     public init(
@@ -656,11 +670,13 @@ public struct SourceInfo: Sendable, Equatable {
     /// The same description with a scan's finding attached — `describe` runs
     /// before the scan (and without it, on the remuxer's own context).
     func with(hdr10Plus finding: HDR10PlusFinding?) -> SourceInfo {
-        SourceInfo(
+        var info = SourceInfo(
             formatName: formatName, duration: duration, video: video,
             audioTracks: audioTracks, subtitleTracks: subtitleTracks,
             chapters: chapters, hdr10Plus: finding
         )
+        info.frameRateScanConsumedPackets = frameRateScanConsumedPackets
+        return info
     }
 
     /// Text subtitle tracks PrismCore turns into WebVTT renditions.
@@ -990,6 +1006,7 @@ public enum SourceProbe {
         var video: VideoTrackInfo?
         var audio: [AudioTrackInfo] = []
         var subtitles: [SubtitleTrackInfo] = []
+        var measuredFrameRate = false
 
         // The video track we report is the one the remuxer would select, so
         // routing and remuxing agree on which stream is "the" video.
@@ -1019,11 +1036,15 @@ public enum SourceProbe {
                 // grid and the software decoder read the rate off it.
                 if verifyingInterlace,
                    !isKnown(stream.pointee.avg_frame_rate), !isKnown(stream.pointee.r_frame_rate),
-                   stream.pointee.disposition & AV_DISPOSITION_ATTACHED_PIC == 0,
-                   let rate = measureFrameRate(input: input, streamIndex: Int32(index), stream: stream) {
-                    stream.pointee.avg_frame_rate = AVRational(
-                        num: Int32(rate.numerator), den: Int32(rate.denominator)
-                    )
+                   stream.pointee.disposition & AV_DISPOSITION_ATTACHED_PIC == 0 {
+                    // Before the answer is known: a scan that finds no rate
+                    // has read the most.
+                    measuredFrameRate = true
+                    if let rate = measureFrameRate(input: input, streamIndex: Int32(index), stream: stream) {
+                        stream.pointee.avg_frame_rate = AVRational(
+                            num: Int32(rate.numerator), den: Int32(rate.denominator)
+                        )
+                    }
                 }
                 video = makeVideoInfo(
                     streamIndex: index, stream: stream,
@@ -1038,7 +1059,7 @@ public enum SourceProbe {
             }
         }
 
-        return SourceInfo(
+        var info = SourceInfo(
             formatName: formatName,
             duration: duration,
             video: video,
@@ -1046,6 +1067,8 @@ public enum SourceProbe {
             subtitleTracks: subtitles,
             chapters: readChapters(input: input)
         )
+        info.frameRateScanConsumedPackets = measuredFrameRate
+        return info
     }
 
     /// The container's chapter list — `AVChapter`s, which the matroska and mov

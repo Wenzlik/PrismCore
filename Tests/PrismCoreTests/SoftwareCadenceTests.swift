@@ -148,6 +148,41 @@ struct SoftwareCadenceTests {
         #expect(timeline.currentTime == CMSampleBufferGetPresentationTimeStamp(first))
     }
 
+    /// The measurement reads packets from the context a session adopts, and the
+    /// session's caption scout reads from it next. On a clip shorter than the
+    /// measurement that left the scout nothing, and CC1 was gone for good.
+    @Test("Measuring a frame rate does not cost a short clip its captions")
+    func measuringKeepsCaptions() async throws {
+        let source = try fixture("hevc_captioned.mkv")
+        let opened = try SourceProbe.open(url: source)
+        #expect(!opened.info.needsRewindBeforeCaptionScout, "nothing was scanned")
+        let context = try #require(opened.consumeContext())
+        let video = try #require(opened.info.video)
+        let stream = try #require(context.pointee.streams[video.streamIndex])
+        stream.pointee.avg_frame_rate = AVRational(num: 0, den: 1)
+        stream.pointee.r_frame_rate = AVRational(num: 0, den: 1)
+        let info = SourceProbe.describe(input: context, verifyingInterlace: true)
+        #expect(info.needsRewindBeforeCaptionScout)
+        #expect(info.with(hdr10Plus: nil).needsRewindBeforeCaptionScout, "lost when a scan's finding is attached")
+
+        // The worst case, a rate that never settles: read on to EOF.
+        var packet = av_packet_alloc()
+        defer { av_packet_free(&packet) }
+        while av_read_frame(context, packet) >= 0 { av_packet_unref(packet) }
+
+        let probed = ProbedSource(
+            info: info, url: source, httpHeaders: [:], context: context,
+            interruptGuard: opened.interruptGuard, timing: opened.timing
+        )
+        let session = try PrismCoreSession(
+            url: source, display: DisplayCapabilities(isHDRReady: true, isDolbyVisionCapable: false), probed: probed
+        )
+        let playlist = try await session.start()
+        let master = try String(contentsOf: playlist, encoding: .utf8)
+        await session.stop()
+        #expect(master.contains("TYPE=SUBTITLES"), "\(master)")
+    }
+
     @Test("The loaded pipeline names the rate it puts out")
     func pipelineDisplayCriteria() throws {
         let display = DisplayCapabilities(isHDRReady: false, isDolbyVisionCapable: false)
