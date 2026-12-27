@@ -575,6 +575,21 @@ switch — which is also what makes **Match Frame Rate** engage on SDR content.
 After the handshake, `controller.currentPanelIsHDR()` is the value to feed back
 into `DisplayCapabilities(panelIsCurrentlyHDR:)` for the next session.
 
+The software path has the same thing, asked of the loaded pipeline:
+
+```swift
+try pipeline.load(probed: probed)            // off the main thread
+if let choice = pipeline.displayCriteria(for: .current()) {
+    controller.apply(choice)
+    await controller.waitForSwitch()
+}
+pipeline.play()
+```
+
+Use it rather than building a choice from `sourceInfo`: interlaced sources come
+out at field rate (25i asks for 50 Hz, 29.97i for 59.94), and Dolby Vision is
+never asked for, because this path does not carry the RPU.
+
 Built-in panels (iPhone, iPad, Mac) engage HDR on demand and skip all of this.
 `PrismCoreSession.isMasterRejection(_:)` plus `makeMuxedFallbackSession()` stays
 as the backstop for the one state no API can prove: Match Content switched off on

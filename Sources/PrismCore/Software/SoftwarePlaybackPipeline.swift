@@ -228,6 +228,36 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         stateLock.withLock { storedSourceInfo }
     }
 
+    /// What to ask the panel for before `play()` — this path's counterpart of
+    /// `PrismCoreSession.displayCriteria`. `nil` before `load`, and for a
+    /// source without video. tvOS hosts hand it to `DisplayCriteriaController`.
+    ///
+    /// Not `sourceInfo`'s own numbers, in two ways. An interlaced source is
+    /// deinterlaced at field rate, so 25i asks for 50 Hz and 29.97i for 59.94:
+    /// a panel matched to the source rate would drop every other frame. And
+    /// Dolby Vision is never asked for, because decoded pixel buffers carry no
+    /// RPU: a Dolby Vision source gets its base layer's range.
+    public func displayCriteria(for display: DisplayCapabilities) -> DisplayCriteriaChoice? {
+        sourceInfo?.video.map { Self.displayCriteria(for: $0, display: display) }
+    }
+
+    static func displayCriteria(
+        for video: VideoTrackInfo, display: DisplayCapabilities
+    ) -> DisplayCriteriaChoice {
+        var frameRate = video.frameRate
+        // The declared order, like `makeDecoders`: it is what engages the
+        // deinterlacer. Progressive frames in interlaced carriage come out at
+        // the source rate and sit evenly on twice it.
+        if video.codedFieldOrder.isInterlaced,
+           let doubled = frameRate.flatMap({ StandardFrameRate.matching($0) })?.doubled {
+            frameRate = doubled.value
+        }
+        return .forSource(
+            dynamicRange: video.dynamicRange, declaredDolbyVision: nil,
+            display: display, frameRate: frameRate
+        )
+    }
+
     /// The audio tracks `selectAudioTrack(streamIndex:)` will accept: every
     /// audio stream this build has a decoder for, in stream order. A track in
     /// `sourceInfo.audioTracks` but not here exists in the container and cannot

@@ -148,6 +148,21 @@ struct SoftwareCadenceTests {
         #expect(timeline.currentTime == CMSampleBufferGetPresentationTimeStamp(first))
     }
 
+    @Test("The loaded pipeline names the rate it puts out")
+    func pipelineDisplayCriteria() throws {
+        let display = DisplayCapabilities(isHDRReady: false, isDolbyVisionCapable: false)
+        for (name, rate) in [("h264_interlaced.mkv", Float(50)), ("h264_aac.mkv", 24)] {
+            let pipeline = SoftwarePlaybackPipeline(
+                videoSink: RecordingVideoSink(), audioSink: RecordingAudioSink(),
+                timeline: RecordingTimeline(), allowHardwareDecode: false
+            )
+            #expect(pipeline.displayCriteria(for: display) == nil)
+            try pipeline.load(url: try fixture(name))
+            defer { pipeline.stop() }
+            #expect(pipeline.displayCriteria(for: display) == DisplayCriteriaChoice(target: .sdr, refreshRate: rate))
+        }
+    }
+
     @Test("A stream with neither frame rate is measured by the probe, and only by the probe")
     func missingRateIsMeasured() throws {
         try withVideoStream(of: "grid_23976_bframes.mkv") { context, stream in
