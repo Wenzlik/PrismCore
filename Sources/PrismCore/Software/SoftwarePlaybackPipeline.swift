@@ -360,6 +360,54 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// queue may be blocked inside a read against a server that stopped
     /// answering, and the trip is what brings that read back.
     private var interruptGuard: ReadInterruptGuard?
+    /// Set by `stop()` in the same critical section that takes the guard it
+    /// trips, so a guard published later — a re-open that was just starting —
+    /// is born cancelled (`publish`) instead of running out its open budget.
+    private var stopRequested = false
+
+    /// What a re-open needs to reach the same bytes again.
+    private struct Source {
+        let url: URL
+        let httpHeaders: [String: String]
+        let coordinatedHTTP: Bool
+        let inputFactory: PrismCoreInputFactory?
+        /// How long the first open took — what a re-open's budget is made of.
+        var firstOpen: Duration = .zero
+        /// The streams the decoders were built from.
+        var streams: [HLSRemuxer.StreamSignature] = []
+    }
+    private var source: Source?
+
+    /// A re-open in progress: scheduled, or between two attempts. While it is
+    /// set the feed loop only drains what is already decoded, and `input` may
+    /// be nil in a pipeline that is otherwise alive.
+    private struct Recovery {
+        /// What playback actually hit — reported if the re-opens fail.
+        let failure: any Error
+        /// Where to resume when it is not the playhead: a seek that failed
+        /// part-way, or one the host made meanwhile.
+        var target: CMTime?
+    }
+    private var recovery: Recovery?
+    private var recoveryPolicy = ProducerRecoveryPolicy()
+    /// The furthest A/V packet read, in seconds, and what a read must pass to
+    /// count as progress after a re-open. The stretch from the playhead up to
+    /// the byte that failed reads fine on every attempt and proves nothing;
+    /// nor does a little beyond it, because where a failing block starts
+    /// shifts with the buffer alignment. Five seconds is about what a landed
+    /// segment proves to the planned remux.
+    private var readFront = -Double.infinity
+    private var progressMark = -Double.infinity
+    private static let progressSeconds = 5.0
+    /// `av_read_frame` refusing bytes, as opposed to failing to get them.
+    /// Each refusal leaves the demuxer further into the file, so a damaged
+    /// cluster is over well within this; a file that is not a film is not.
+    private var demuxCorruption = CorruptPacketRun(label: "software demuxer", limit: 100)
+
+    /// `av_read_frame` failed, and a fresh context may read on. Its own type,
+    /// because what it needs — a new demuxer, a seek, flushed decoders —
+    /// cannot happen inside the feed loop that finds it.
+    private struct SourceReadFailure: Error { let underlying: any Error }
     /// Where an adopted context came from, kept alive until teardown: the
     /// guard's callback holds an unretained pointer and `ProbedSource` is what
     /// owns the guard on that path.
@@ -458,8 +506,10 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         )
     }
 
-    // Injecting the FFmpeg call lets tests refuse a seek without network timing.
+    // Injecting the FFmpeg calls lets tests refuse a seek without network
+    // timing, and damage a read no fixture provokes on every demuxer version.
     private let demuxSeek: (UnsafeMutablePointer<AVFormatContext>, Int64) -> Int32
+    private let demuxRead: (UnsafeMutablePointer<AVFormatContext>, UnsafeMutablePointer<AVPacket>) -> Int32
 
     /// Injected seam — the constructor tests use. See `SampleBufferSinks.swift`
     /// for why the boundary sits here.
@@ -472,9 +522,13 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         audioDelaySeconds: Double = 0,
         demuxSeek: @escaping (UnsafeMutablePointer<AVFormatContext>, Int64) -> Int32 = { input, target in
             avformat_seek_file(input, -1, Int64.min, target, target, AVSEEK_FLAG_BACKWARD)
+        },
+        demuxRead: @escaping (UnsafeMutablePointer<AVFormatContext>, UnsafeMutablePointer<AVPacket>) -> Int32 = {
+            av_read_frame($0, $1)
         }
     ) {
         self.demuxSeek = demuxSeek
+        self.demuxRead = demuxRead
         self.videoSink = videoSink
         self.audioSink = audioSink
         self.timeline = timeline
@@ -507,8 +561,8 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     ///   `nil` (or zero) starts at the head.
     public func load(url: URL, httpHeaders: [String: String] = [:], startAt: CMTime? = nil, coordinatedHTTP: Bool = false) throws {
         try load(startAt: startAt) {
-            try openInput(url: url, httpHeaders: httpHeaders, coordinatedHTTP: coordinatedHTTP,
-                          role: .first(skipAttachments: false))
+            source = Source(url: url, httpHeaders: httpHeaders, coordinatedHTTP: coordinatedHTTP, inputFactory: nil)
+            try openInput(role: .first(skipAttachments: false))
         }
     }
 
@@ -525,11 +579,15 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// the call never fails for a reason the host cannot see.
     public func load(probed: ProbedSource, startAt: CMTime? = nil) throws {
         try load(startAt: startAt) {
+            source = Source(
+                url: probed.url, httpHeaders: probed.httpHeaders,
+                coordinatedHTTP: probed.interruptGuard.usesCoordinatedHTTP, inputFactory: probed.inputFactory,
+                firstOpen: probed.timing.total
+            )
             if let adopted = probed.consumeContext() {
                 try adoptInput(adopted, from: probed)
             } else {
-                try openInput(url: probed.url, httpHeaders: probed.httpHeaders,
-                              coordinatedHTTP: probed.interruptGuard.usesCoordinatedHTTP, role: .reopen)
+                try openInput(role: .reopen)
             }
         }
     }
@@ -565,14 +623,16 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             } catch {
                 teardown()
                 setState(.failed)
-                throw error
+                // Not retried here: the host is waiting inside this call, and
+                // its fallback is another engine rather than a longer wait.
+                throw (error as? SourceReadFailure)?.underlying ?? error
             }
         }
     }
 
     public func play() {
         feedQueue.async { [self] in
-            guard input != nil, !stopped else { return }
+            guard input != nil || recovery != nil, !stopped else { return }
             // Resuming from `.ended` would need a seek first; a host that wants
             // replay calls seek(to: .zero) then play().
             guard storedStateIsResumable else { return }
@@ -584,7 +644,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
 
     public func pause() {
         feedQueue.async { [self] in
-            guard input != nil, !stopped, state == .playing else { return }
+            guard input != nil || recovery != nil, !stopped, state == .playing else { return }
             timeline.setRate(0, time: timeline.currentTime)
             setState(.paused)
         }
@@ -613,9 +673,18 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             return seekGeneration
         }
         feedQueue.async { [self] in
-            guard let input, !stopped else { return }
+            guard !stopped else { return }
             // Superseded before it ran: the newer seek does the work.
             guard isCurrentSeek(generation) else { return }
+            guard recovery == nil else {
+                // Nothing to seek in until the source is back; the re-open
+                // resumes here instead of where playback broke off.
+                recovery?.target = time
+                readFront = -.infinity
+                progressMark = -.infinity
+                return
+            }
+            guard let input else { return }
             let wasPlaying = state == .playing
 
             // Stop the clock first: refilling under a running clock means every
@@ -635,45 +704,158 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             // renderers are re-fed from there — a gap of the queue's
             // look-ahead, which beats staying black.
 
-            videoDecoder?.flushBuffers()
-            audioDecoder?.flushBuffers()
-            clearPendingVideo()
-            pendingAudio.removeAll()
-            // Hold the last frame instead of blanking: the post-seek keyframe can
-            // be half a second of decode away on exactly the codecs this path
-            // serves, and a black flash reads as a bug.
-            videoSink.flush(removingDisplayedImage: false)
-            audioSink.flush()
-            reachedEOF = false
-            videoTailPending = false
-            clockAnchored = false
-            cancelEndObserver()
-            // The renderer's queue is gone with the flush, and any in-flight
-            // track-switch discard is moot — the seek moved the target.
-            lastEnqueuedVideoPTS = .invalid
-            lastEnqueuedVideoEnd = .invalid
-            lastEnqueuedAudioEnd = .invalid
-            subtitleCues.reset()
-            beginDiscarding(upTo: time)
-
-            do {
-                try pumpUntilAnchored(bailingIfSuperseded: generation)
-            } catch {
-                fail(error)
-                return
-            }
-            guard isCurrentSeek(generation) else {
-                // A newer seek arrived while this one was decoding towards its
-                // target; it is queued right behind us and will flush anyway,
-                // so don't restart the clock on a position nobody wants.
-                return
-            }
-            setState(wasPlaying ? .playing : .paused)
-            if wasPlaying {
-                timeline.setRate(1, time: anchorTime)
-            }
-            pump()
+            // Somewhere else in the file: what was read before says nothing
+            // about progress from here.
+            readFront = -.infinity
+            progressMark = -.infinity
+            refill(from: time, generation: generation, resumePlaying: wasPlaying)
         }
+    }
+
+    /// The demuxer has just been moved to `time`: drop everything decoded from
+    /// where it was, prime from there, and let the clock go again. The second
+    /// half of a seek, and of a re-opened source. Feed queue only, clock
+    /// stopped.
+    private func refill(from time: CMTime, generation: UInt64, resumePlaying: Bool) {
+        videoDecoder?.flushBuffers()
+        audioDecoder?.flushBuffers()
+        clearPendingVideo()
+        pendingAudio.removeAll()
+        // Hold the last frame instead of blanking: the post-seek keyframe can
+        // be half a second of decode away on exactly the codecs this path
+        // serves, and a black flash reads as a bug.
+        videoSink.flush(removingDisplayedImage: false)
+        audioSink.flush()
+        reachedEOF = false
+        videoTailPending = false
+        clockAnchored = false
+        cancelEndObserver()
+        // The renderer's queue is gone with the flush, and any in-flight
+        // track-switch discard is moot — the seek moved the target.
+        lastEnqueuedVideoPTS = .invalid
+        lastEnqueuedVideoEnd = .invalid
+        lastEnqueuedAudioEnd = .invalid
+        subtitleCues.reset()
+        beginDiscarding(upTo: time)
+
+        do {
+            try pumpUntilAnchored(bailingIfSuperseded: generation)
+        } catch {
+            // The state is set first: a seek out of `.ended` that has to
+            // re-open the source resumes like any other.
+            if error is SourceReadFailure { setState(resumePlaying ? .playing : .paused) }
+            feedFailed(error, resumeAt: time)
+            return
+        }
+        guard isCurrentSeek(generation) else {
+            // A newer seek arrived while this one was decoding towards its
+            // target; it is queued right behind us and will flush anyway,
+            // so don't restart the clock on a position nobody wants.
+            return
+        }
+        setState(resumePlaying ? .playing : .paused)
+        if resumePlaying {
+            timeline.setRate(1, time: anchorTime)
+        }
+        pump()
+    }
+
+    // MARK: - Source recovery
+
+    /// Where every error of the feed loop ends up. A failed READ re-opens the
+    /// source (`ProducerRecoveryPolicy`, as in a planned remux); everything
+    /// else ends playback.
+    private func feedFailed(_ error: any Error, resumeAt target: CMTime? = nil) {
+        // `stop()` aborts the read it lands in. That is the teardown it is
+        // queued behind us to finish, not a failure to report or repair.
+        if stateLock.withLock({ stopRequested }) { return }
+        guard let read = error as? SourceReadFailure else { return fail(error) }
+        // A failed pipeline can still be pumped (memory pressure lifting); it
+        // must not come back to life here.
+        guard storedStateIsResumable else { return fail(read.underlying) }
+        progressMark = readFront + Self.progressSeconds
+        scheduleReopen(after: read.underlying, target: target, reopening: false)
+    }
+
+    /// Schedule the next re-open, or give up. The backoff is a timer on the
+    /// feed queue and not a sleep in it: pause, seek and above all `stop()`
+    /// get their turn at once, and a stopped pipeline has nothing to interrupt.
+    private func scheduleReopen(after failure: any Error, target: CMTime?, reopening: Bool) {
+        let cause = PrismCoreError.classify(failure)
+        guard source != nil, let attempt = recoveryPolicy.nextAttempt(
+            for: cause, at: ProcessInfo.processInfo.systemUptime, reopening: reopening
+        ) else {
+            // The failure playback hit, unless the re-open got a final answer
+            // about the source (a 404 now): then that is what the host acts on.
+            let original = recovery?.failure ?? failure
+            fail(cause.retryability == .permanent ? failure : original)
+            return
+        }
+        if recovery == nil { recovery = Recovery(failure: failure, target: target) }
+        PrismCoreLog.notice(
+            "software playback: source read failed (\(cause)); re-opening, attempt \(attempt.number)"
+                + " of \(ProducerRecoveryPolicy.maxAttempts) in \(Int(attempt.delay.seconds)) s"
+        )
+        feedQueue.asyncAfter(deadline: .now() + attempt.delay.seconds) { [weak self] in self?.reopen() }
+    }
+
+    /// One attempt: a new context on the same source, positioned where the
+    /// viewer is, feeding the decoders that are already there.
+    private func reopen() {
+        guard !stopped, let pending = recovery, let source else { return }
+        // First, not after the new one stands: a host factory that hands out
+        // one connection at a time has none left for us otherwise.
+        teardownInput()
+        let target: CMTime
+        do {
+            // Never with the attachments: the libass tracks of the first open
+            // keep their fonts and their events.
+            try openContext(role: .reopen, budget: HLSRemuxer.reopenBudget(firstOpen: source.firstOpen))
+            guard let input, HLSRemuxer.streamSignatures(of: input) == source.streams else {
+                // Not the source the decoders were built from.
+                PrismCoreLog.notice("software playback: re-opened source no longer has the same streams; giving up")
+                fail(pending.failure)
+                return
+            }
+            target = pending.target ?? resumePosition
+            timeline.setRate(0, time: timeline.currentTime)
+            assIndexPrimed = false
+            prerollASSEvents(input, before: target)
+            guard seekDemuxer(input, to: target) else {
+                // At the head of the film instead of where the viewer is.
+                throw FFmpegError(code: swift_AVERROR(EIO), operation: "avformat_seek_file(re-open)")
+            }
+        } catch {
+            let cause = sourceFailure(behind: error)
+            teardownInput()
+            if stateLock.withLock({ stopRequested }) { return }
+            scheduleReopen(after: cause, target: nil, reopening: true)
+            return
+        }
+        recovery = nil
+        recoveryPolicy.noteRecovered()
+        PrismCoreLog.notice("software playback: source re-opened")
+        refill(
+            from: target, generation: seekLock.withLock { seekGeneration }, resumePlaying: state == .playing
+        )
+    }
+
+    /// Where the viewer is: the clock, unless it ran on past the last buffer
+    /// while the source was away — nothing after that one was shown or heard.
+    private var resumePosition: CMTime {
+        let now = timeline.currentTime.isNumeric ? timeline.currentTime : anchorTime
+        // Audio ends are on the delayed axis; the demuxer is not.
+        let audioEnd = lastEnqueuedAudioEnd - CMTime(seconds: audioDelaySeconds, preferredTimescale: 1_000_000)
+        let ends = [lastEnqueuedVideoEnd, audioEnd].filter(\.isNumeric)
+        return ends.max().map { min(now, $0) } ?? now
+    }
+
+    /// What the source's transport says is behind a failing libav* call, most
+    /// specific first — the order `HLSRemuxer` reports in, so one failure
+    /// reads the same on both paths.
+    private func sourceFailure(behind error: any Error) -> any Error {
+        let readGuard = stateLock.withLock { interruptGuard }
+        return readGuard?.customInputFailure ?? readGuard?.failedReadCause ?? readGuard?.originFailure ?? error
     }
 
     private func isCurrentSeek(_ generation: UInt64) -> Bool {
@@ -997,7 +1179,11 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         // With the guard tripped the read aborts (`AVERROR_EXIT`), the loop
         // fails out, and the sync below gets its turn. Permanent cancellation
         // survives a concurrently finishing seek disarming its deadline.
-        stateLock.withLock { interruptGuard }?.cancel()
+        let readGuard = stateLock.withLock {
+            stopRequested = true
+            return interruptGuard
+        }
+        readGuard?.cancel()
         feedQueue.sync {
             guard !stopped else { return }
             stopped = true
@@ -1035,21 +1221,38 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// network this open IS the wait the user sees.
     /// `role` is `.reopen` whenever a probe already opened this source: the
     /// fonts were read once, and this path does not render them anyway.
-    private func openInput(
-        url: URL, httpHeaders: [String: String], coordinatedHTTP: Bool = false,
-        role: SourceOpenTuning.OpenRole
-    ) throws {
+    private func openInput(role: SourceOpenTuning.OpenRole) throws {
+        let started = ContinuousClock.now
+        try openContext(role: role, budget: SourceOpenTuning.probeBudget)
+        source?.firstOpen = ContinuousClock.now - started
+        try describeInput()
+    }
+
+    /// The open alone — what a re-open repeats, without describing the source
+    /// to the host again.
+    private func openContext(role: SourceOpenTuning.OpenRole, budget: Duration) throws {
+        guard let source else { throw Failure.notLoaded }
         // Publish before allocation, as on the original software path; stop()
         // reaches the permanent callback throughout open and analysis.
         let readGuard = ReadInterruptGuard()
-        stateLock.withLock { interruptGuard = readGuard }
+        publish(readGuard)
         defer { readGuard.disarm() }
         _ = try SourceOpener.open(
-            url: url, httpHeaders: httpHeaders, coordinatedHTTP: coordinatedHTTP,
-            role: role, interruptGuard: readGuard, budget: SourceOpenTuning.probeBudget, policy: .software,
+            url: source.url, httpHeaders: source.httpHeaders, coordinatedHTTP: source.coordinatedHTTP,
+            inputFactory: source.inputFactory,
+            role: role, interruptGuard: readGuard, budget: budget, policy: .software,
             opened: { self.input = $0 }
         )
-        try describeInput()
+    }
+
+    /// Make `readGuard` the one `stop()` trips — already tripped, if `stop()`
+    /// has been and found none.
+    private func publish(_ readGuard: ReadInterruptGuard) {
+        let late = stateLock.withLock {
+            interruptGuard = readGuard
+            return stopRequested
+        }
+        if late { readGuard.cancel() }
     }
 
     /// Take over a probe's context: its guard, its description, and a read
@@ -1061,7 +1264,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     ) throws {
         input = context
         adoptedSource = probed
-        stateLock.withLock { interruptGuard = probed.interruptGuard }
+        publish(probed.interruptGuard)
         // An expired probe budget latched AVERROR_EXIT in the AVIOContext and
         // the first read here would return it verbatim; the probe clears it,
         // but a context that travelled through other hands may not have been.
@@ -1075,22 +1278,26 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             // open costs the round trip this path was meant to save, and is
             // the only way to start at the head there.
             teardownInput()
-            try openInput(url: probed.url, httpHeaders: probed.httpHeaders,
-                          coordinatedHTTP: probed.interruptGuard.usesCoordinatedHTTP, role: .reopen)
+            try openInput(role: .reopen)
             return
         }
         try describeInput(using: probed.info)
     }
 
     /// Close the demux context (and release what travels with it) without
-    /// touching decoders or sinks — the adopt-then-reopen fallback.
+    /// touching decoders or sinks — the adopt-then-reopen fallback, and every
+    /// recovery attempt.
     private func teardownInput() {
+        let readGuard = stateLock.withLock { interruptGuard }
         if input != nil {
-            let readGuard = stateLock.withLock { interruptGuard }
             withExtendedLifetime(readGuard) {
                 avformat_close_input(&input)
             }
         }
+        // Only now that the context is closed: its callbacks hold the input
+        // unretained. The host keeps an adopted source's guard alive, so
+        // dropping ours alone would not give its connection back.
+        readGuard?.releaseHostInput()
         adoptedSource = nil
         stateLock.withLock { interruptGuard = nil }
     }
@@ -1101,6 +1308,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// costs decoded frames and must not be paid twice.
     private func describeInput(using info: SourceInfo? = nil) throws {
         guard let context = input else { throw Failure.notLoaded }
+        source?.streams = HLSRemuxer.streamSignatures(of: context)
         let known = context.pointee.duration
         if known != swift_AV_NOPTS_VALUE() {
             stateLock.withLock { storedDurationSeconds = Double(known) / Double(AV_TIME_BASE) }
@@ -1210,7 +1418,13 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
 
     /// One pass of drain-then-read. Always on `feedQueue`.
     private func pump() {
-        guard !stopped, input != nil else { return }
+        guard !stopped else { return }
+        if recovery != nil {
+            // Nothing to read, but what is decoded still plays.
+            drainPending()
+            return
+        }
+        guard input != nil else { return }
         do {
             while !stopped {
                 drainPending()
@@ -1248,7 +1462,7 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                 try readAndDecodeOnePacket()
             }
         } catch {
-            fail(error)
+            feedFailed(error)
         }
     }
 
@@ -1414,8 +1628,12 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     private func readAndDecodeOnePacket() throws {
         guard let input, let packet else { return }
 
-        let readResult = av_read_frame(input, packet)
-        if readResult == swift_AVERROR_EOF() {
+        let readResult = demuxRead(input, packet)
+        // Some demuxers (mov) answer a failed read with a plain EOF, which
+        // ended the film wherever the connection dropped; the I/O context
+        // still has the error latched.
+        let readError = min(0, input.pointee.pb?.pointee.error ?? 0)
+        if readResult == swift_AVERROR_EOF(), readError == 0 {
             reachedEOF = true
             // A container that never stated its duration has now been read to
             // the end, and the furthest packet end IS the duration — the one
@@ -1432,8 +1650,20 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             try audioDecoder?.decode(nil, emit: acceptAudio)
             return
         }
-        try FFmpegError.check(readResult, "av_read_frame")
+        if readResult < 0 {
+            if readResult == swift_AVERROR_INVALIDDATA(), readError == 0 {
+                // Refused bytes, not missing ones: the next call reads on past
+                // them. Re-opening would only lead back to the same place.
+                try demuxCorruption.skip(readResult, "av_read_frame")
+                return
+            }
+            throw SourceReadFailure(underlying: sourceFailure(behind: FFmpegError(
+                code: readResult == swift_AVERROR_EOF() ? readError : readResult, operation: "av_read_frame"
+            )))
+        }
+        demuxCorruption.endRun()
         defer { av_packet_unref(packet) }
+        noteReadProgress(of: packet, in: input)
 
         // The duration is knowledge, not a constant: the header may not have
         // carried one at `load`, and libavformat can learn it later. While the
@@ -1476,6 +1706,19 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         default:
             break   // a stream we didn't select (second audio track, subtitles)
         }
+    }
+
+    /// Tell the recovery policy once reading is well past where it last failed
+    /// (see `readFront`).
+    private func noteReadProgress(
+        of packet: UnsafeMutablePointer<AVPacket>, in input: UnsafeMutablePointer<AVFormatContext>
+    ) {
+        let index = packet.pointee.stream_index
+        guard index == videoStreamIndex || index == audioStreamIndex, packet.pointee.pts != swift_AV_NOPTS_VALUE(),
+              let stream = input.pointee.streams[Int(index)] else { return }
+        let seconds = Double(packet.pointee.pts) * av_q2d(stream.pointee.time_base)
+        readFront = max(readFront, seconds)
+        if seconds > progressMark { recoveryPolicy.noteProgress() }
     }
 
     private func assHeader(for stream: UnsafeMutablePointer<AVStream>) -> ASSScriptHeader? {
@@ -1565,7 +1808,9 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     private func fail(_ error: any Error) {
         // A read or decode error ends the session: the renderers keep whatever
         // they were given (so the last second still plays out) and the state
-        // tells the host to route elsewhere.
+        // tells the host to route elsewhere. A re-open still on its timer must
+        // not bring the session back after that.
+        recovery = nil
         videoSink.stopRequestingSamples()
         audioSink.stopRequestingSamples()
         timeline.setRate(0, time: timeline.currentTime)
@@ -1583,6 +1828,8 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     // MARK: - Teardown
 
     private func teardown() {
+        recovery = nil
+        source = nil
         cancelEndObserver()
         subtitleCues.reset()
         assHeaders = [:]
@@ -1606,17 +1853,10 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         if packet != nil {
             av_packet_free(&packet)
         }
-        if input != nil {
-            // The guard's callback runs on the teardown reads too (a tail
-            // request being torn down), and it holds an unretained pointer —
-            // keep the guard alive through the close.
-            let readGuard = stateLock.withLock { interruptGuard }
-            withExtendedLifetime(readGuard) {
-                avformat_close_input(&input)
-            }
-        }
-        adoptedSource = nil
-        stateLock.withLock { interruptGuard = nil }
+        // The guard's callback runs on the teardown reads too (a tail request
+        // being torn down), and it holds an unretained pointer — this keeps
+        // the guard alive through the close.
+        teardownInput()
         videoStreamIndex = -1
         audioStreamIndex = -1
         stateLock.withLock { storedSelectedAudioStreamIndex = -1 }
