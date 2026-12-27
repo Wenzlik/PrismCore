@@ -181,9 +181,14 @@ struct SoftwareCadenceTests {
             let microsecond = CMTime(value: 1, timescale: 1_000_000)
             let pal = AVRational(num: 25, den: 1)
             for deinterlace in [false, true] {
-                #expect(try margin(100, pal, deinterlace: deinterlace) == CMTime(value: 5, timescale: 1000) + microsecond)
-                #expect(try margin(1000, pal, deinterlace: deinterlace) == CMTime(value: 1, timescale: 2000) + microsecond)
-                #expect(try margin(100, AVRational(num: 2350, den: 100), deinterlace: deinterlace) == microsecond)
+                // `try` stays outside `#expect`: a closure whose only `try` is
+                // inside a macro argument is not inferred as throwing.
+                let coarse = try margin(100, pal, deinterlace: deinterlace)
+                let fine = try margin(1000, pal, deinterlace: deinterlace)
+                let gridless = try margin(100, AVRational(num: 2350, den: 100), deinterlace: deinterlace)
+                #expect(coarse == CMTime(value: 5, timescale: 1000) + microsecond)
+                #expect(fine == CMTime(value: 1, timescale: 2000) + microsecond)
+                #expect(gridless == microsecond)
             }
         }
     }
