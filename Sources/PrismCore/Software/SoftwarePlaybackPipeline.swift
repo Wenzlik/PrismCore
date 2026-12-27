@@ -101,8 +101,10 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// drain schedules, not to buffer playback (the renderers do that
     /// themselves, and a deep queue here only delays a seek's flush).
     struct Pacing {
-        /// ~0.25 s at 24 fps.
-        var videoDepth = 6
+        /// 0.5 s at 24 fps, 0.2 s at 60: room for a slow frame or a short read
+        /// stall. For large frames `maxPendingVideoBytes` binds first, so this
+        /// costs 4K nothing.
+        var videoDepth = 12
         /// ~0.5–0.7 s of audio, depending on the codec's frame size. Deeper than
         /// video because audio dropouts are far more noticeable than a late
         /// frame, so this is the queue that should be able to ride out a stall.
@@ -115,12 +117,34 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         /// frame count says. Frames are not a unit of memory: 24 pending
         /// frames is 3 MB of 480p and 600 MB of 4K P010, and the frame-count
         /// cap alone let a UHD source chase audio straight into a jetsam kill.
-        /// 64 MB is ~5 frames of 4K 10-bit, ~20 of 1080p — enough to decouple
-        /// the renderers, which is all this queue is for.
+        /// 64 MB is ~5 frames of 8-bit 4K, ~3 of 10-bit, ~20 of 1080p — enough
+        /// to decouple the renderers, which is all this queue is for.
         var maxPendingVideoBytes = 64 << 20
         /// How much content a seek may decode-and-discard before it gives up
         /// on landing at the target and shows from the keyframe instead.
         var maxSeekDiscardSeconds = 2.0
+    }
+
+    /// Counts video frames handed to the renderer when the clock had already
+    /// passed them: decode or the source did not keep up, and the frame was
+    /// dropped or shown late. Says so at most once per `noticeInterval` — a
+    /// decoder that is too slow is late on every frame.
+    struct LateFrameMonitor {
+        static let noticeInterval: Duration = .seconds(10)
+        private(set) var count = 0
+        private var lastNotice: ContinuousClock.Instant?
+
+        /// The line to log, when one is due.
+        mutating func record(
+            presentationTime: CMTime, clock: CMTime, now: ContinuousClock.Instant = .now
+        ) -> String? {
+            guard presentationTime.isNumeric, clock.isNumeric, presentationTime < clock else { return nil }
+            count += 1
+            if let lastNotice, now - lastNotice < Self.noticeInterval { return nil }
+            lastNotice = now
+            let late = Int(CMTimeGetSeconds(clock - presentationTime) * 1000)
+            return "software video: frame \(late) ms late at the renderer, \(count) late so far"
+        }
     }
 
     /// Called on the feed queue whenever `state` changes. Set before `load`.
@@ -369,11 +393,12 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     private var videoStreamIndex: Int32 = -1
     private var audioStreamIndex: Int32 = -1
 
-    private var pendingVideo: [CMSampleBuffer] = []
+    private(set) var pendingVideo: [CMSampleBuffer] = []
     /// Decoded bytes held in `pendingVideo`, kept alongside so the byte cap
     /// is one comparison rather than a walk of the queue per packet.
     private var pendingVideoBytes = 0
     private var pendingAudio: [CMSampleBuffer] = []
+    private(set) var lateVideoFrames = LateFrameMonitor()
     /// Set while the system reports memory pressure: the pending window
     /// shrinks to the minimum that still decouples the renderers, and the
     /// pixel pool is flushed of its idle buffers. Restored on `.normal`.
@@ -1263,6 +1288,12 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             pendingVideo.removeFirst()
             pendingVideoBytes = max(0, pendingVideoBytes - Self.decodedByteCount(of: next))
             let pts = CMSampleBufferGetPresentationTimeStamp(next)
+            // Only under a running clock: paused, and through a seek's refill,
+            // the clock is parked and nothing can be late.
+            if timeline.rate != 0,
+               let notice = lateVideoFrames.record(presentationTime: pts, clock: timeline.currentTime) {
+                PrismCoreLog.notice(notice)
+            }
             if pts.isValid, !lastEnqueuedVideoPTS.isValid || pts > lastEnqueuedVideoPTS {
                 lastEnqueuedVideoPTS = pts
             }
