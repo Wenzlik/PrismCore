@@ -21,7 +21,7 @@ import Libavutil
 /// often enough, and AudioToolbox's silence over a silent core is the correct
 /// answer, not the bug. So the fallback needs both halves on the same frames:
 /// FFmpeg's core *audible* (above `audibleThreshold`) **and** AudioToolbox's
-/// output silent. A core that stayed silent for the whole budget is
+/// output silent. A core that stayed silent for the whole `packetBudget` is
 /// inconclusive, and inconclusive keeps JOC — as does every failure on the
 /// AudioToolbox side, which is a broken probe, not a silent decode.
 ///
@@ -31,10 +31,18 @@ import Libavutil
 /// the answer can change anything (the first init write wins, see
 /// `AudioRenditionWriter.writeInitSegment`), and the first moment the exact
 /// `dec3` we would serve exists to hand AudioToolbox as its magic cookie. Until
-/// then the track's first `packetBudget` packets are copied aside (`collect`);
-/// the first cut decodes them, caches the verdict and frees them. Only tracks
-/// whose bitstream carries JOC (`atmosComplexityIndex != nil`) are probed;
-/// everything else is never decoded.
+/// then the track's packets are copied aside (`collect`); the first cut decodes
+/// them, caches the verdict and frees them.
+///
+/// The head segment is about two seconds, and a film that opens on silence has
+/// said nothing by then. So while those packets leave the question open,
+/// `decide` goes on to the track's following ones through `lookahead`
+/// (`PacketLookahead`), *before* it returns: the init is not written, so not
+/// fetchable, until the verdict is in, and never changes afterwards. A track
+/// audible in its head segment is decided from it and reads nothing ahead.
+///
+/// Only tracks whose bitstream carries JOC (`atmosComplexityIndex != nil`) are
+/// probed; everything else is never decoded.
 final class SilentJOCProbe {
 
     enum Verdict: Equatable {
@@ -47,8 +55,8 @@ final class SilentJOCProbe {
     enum Reason: Equatable {
         /// AudioToolbox produced audible PCM: JOC works on this system.
         case appleAudible
-        /// The core never got audible enough to tell — a silent intro looks
-        /// exactly like this, and must keep its Atmos.
+        /// The core never got audible enough to tell, lookahead included — a
+        /// silent source looks exactly like this, and must keep its Atmos.
         case inconclusive
         /// AudioToolbox could not be built or reported an error. A probe that
         /// failed proves nothing about the stream.
@@ -66,20 +74,35 @@ final class SilentJOCProbe {
         func peak(of packet: UnsafeBufferPointer<UInt8>) throws -> Float?
     }
 
-    /// Packets collected before the init is written. ~3 s of E-AC-3 (32 ms a
-    /// frame) — longer than the 2 s head segment, so in practice the first cut
-    /// is what ends collection; the budget only bounds memory (≈ 300 KB at
-    /// 768 kbit/s) and decode time if a cut is late.
-    static let packetBudget = 96
+    /// Packets of the track the probe may decode, collected and read ahead
+    /// together: ~20 s of E-AC-3 (32 ms a frame). Bounds the copies `collect`
+    /// keeps when a cut is late (≈ 2 MB at 768 kbit/s) and the decode time.
+    /// What reading ahead costs the source is `PacketLookahead`'s to bound.
+    static let packetBudget = 640
     /// -80 dBFS. Silence from AudioToolbox is exact zeros, but a quiet core
     /// with dither must not count as audible, and a real programme is far above.
     static let audibleThreshold: Float = 1e-4
+    /// -120 dBFS: AudioToolbox output up to here is the all-zero PCM of the
+    /// bug. Between this and `audibleThreshold` it proves nothing either way:
+    /// the two decoders do not apply the same level (dialnorm), so a slow
+    /// fade-in puts the core over the audible line while a *working* JOC decode
+    /// is still a few dB under it, and that must not read as silence.
+    static let digitalSilence: Float = 1e-6
     /// Audible core frames — with AudioToolbox output counted over the same
     /// stretch — needed before silence is called a bug: ~256 ms, so one stray
     /// transient or the decoder's own priming delay cannot decide it.
     static let requiredAudibleFrames = 8
+    /// Audible core frames (~1 s) after which an undecided probe stops reading
+    /// ahead: the intro is over and AudioToolbox still gave no usable answer
+    /// (no PCM at all, say), so more of the film would only delay the init.
+    static let unansweredAudibleFrames = 32
+
+    /// The track's next packet after the collected ones, or `nil` when there is
+    /// no more to be had (end of source, a budget, a cancel).
+    typealias Lookahead = () -> [UInt8]?
 
     private let budget: Int
+    private var lookahead: Lookahead?
     private let makeCore: () throws -> PeakDecoder
     private let makeApple: (_ cookie: [UInt8]) throws -> PeakDecoder
     private var packets: [[UInt8]] = []
@@ -87,8 +110,9 @@ final class SilentJOCProbe {
     private(set) var verdict: Verdict?
 
     /// Production: FFmpeg's `eac3` decoder against AudioToolbox's.
-    convenience init(sampleRate: Int, channelCount: Int) {
+    convenience init(sampleRate: Int, channelCount: Int, lookahead: Lookahead?) {
         self.init(
+            lookahead: lookahead,
             makeCore: { try FFmpegEAC3PeakDecoder() },
             makeApple: { try AudioToolboxEAC3PeakDecoder(sampleRate: sampleRate, channelCount: channelCount, cookie: $0) }
         )
@@ -96,10 +120,12 @@ final class SilentJOCProbe {
 
     init(
         budget: Int = SilentJOCProbe.packetBudget,
+        lookahead: Lookahead? = nil,
         makeCore: @escaping () throws -> PeakDecoder,
         makeApple: @escaping (_ cookie: [UInt8]) throws -> PeakDecoder
     ) {
         self.budget = budget
+        self.lookahead = lookahead
         self.makeCore = makeCore
         self.makeApple = makeApple
     }
@@ -120,6 +146,7 @@ final class SilentJOCProbe {
         let decided = run(cookie: cookie)
         verdict = decided
         packets = []
+        lookahead = nil
         return decided
     }
 
@@ -132,8 +159,8 @@ final class SilentJOCProbe {
             return .keepJOC(.appleFailed)
         }
         var tally = Tally()
-        for packet in packets {
-            let answer: Verdict? = packet.withUnsafeBufferPointer { bytes in
+        func judge(_ packet: [UInt8]) -> Verdict? {
+            packet.withUnsafeBufferPointer { bytes in
                 // A core packet FFmpeg cannot decode just answers nothing; the
                 // reference being unsure is not a reason to drop Atmos.
                 let corePeak = try? core.peak(of: bytes)
@@ -144,24 +171,45 @@ final class SilentJOCProbe {
                     return .keepJOC(.appleFailed)
                 }
             }
-            if let answer { return answer }
         }
-        return .keepJOC(.inconclusive)
+        for packet in packets {
+            if let answer = judge(packet) { return answer }
+        }
+        guard let lookahead else { return .keepJOC(.inconclusive) }
+        var answer: Verdict?
+        var used = packets.count
+        while answer == nil, used < budget, !tally.isUnanswered, let packet = lookahead() {
+            used += 1
+            answer = judge(packet)
+        }
+        let verdict = answer ?? .keepJOC(.inconclusive)
+        if used > packets.count {
+            // The one trace a field log has of why a start took longer.
+            PrismCoreLog.notice("E-AC-3 JOC probe: silent head, read \(used - packets.count) more audio packets before the init: \(verdict)")
+        }
+        return verdict
     }
 
     /// The decision rule, packet by packet — pure, so the invariant above is
     /// tested directly rather than through two real decoders.
     struct Tally {
         private var audibleCoreFrames = 0
-        /// AudioToolbox outputs since the core first got audible: AudioToolbox
-        /// delays its output, so "the same frames" is a stretch, not an index.
+        /// Silent AudioToolbox outputs since the core first got audible:
+        /// AudioToolbox delays its output, so "the same frames" is a stretch,
+        /// not an index.
         private var appleOutputsSinceAudible = 0
+
+        /// The core has been audible for long enough that more packets will
+        /// not settle what these did not.
+        var isUnanswered: Bool { audibleCoreFrames >= SilentJOCProbe.unansweredAudibleFrames }
 
         /// `nil` while undecided.
         mutating func note(core: Float?, apple: Float?) -> Verdict? {
             if let apple, apple > SilentJOCProbe.audibleThreshold { return .keepJOC(.appleAudible) }
             if let core, core > SilentJOCProbe.audibleThreshold { audibleCoreFrames += 1 }
-            if apple != nil, audibleCoreFrames > 0 { appleOutputsSinceAudible += 1 }
+            if let apple, apple <= SilentJOCProbe.digitalSilence, audibleCoreFrames > 0 {
+                appleOutputsSinceAudible += 1
+            }
             if audibleCoreFrames >= SilentJOCProbe.requiredAudibleFrames,
                appleOutputsSinceAudible >= SilentJOCProbe.requiredAudibleFrames {
                 return .fallbackToCore

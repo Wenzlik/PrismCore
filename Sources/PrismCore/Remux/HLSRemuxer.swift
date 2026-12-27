@@ -1042,6 +1042,17 @@ final class HLSRemuxer: @unchecked Sendable {
         // video stream's `configure`, `reanchor`, the bridge rebuild — must
         // see the new context, never the freed one.
         guard var input = openedInput else { throw Failure.openProducedNoContext }
+        // Every read of the copy loop goes through this, so that a silent-JOC
+        // probe can see past a silent intro before the init is written.
+        let lookahead = PacketLookahead(isCancelled: { [cancelled] in cancelled.isSet })
+        // Explicit: the renditions' closures keep the object past this run.
+        defer { lookahead.discard() }
+        /// One probe's view of its track's upcoming packets. Used by a single
+        /// `SilentJOCProbe.decide`, during which the copy loop takes nothing.
+        func silentJOCLookahead(ofStream index: Int) -> SilentJOCProbe.Lookahead {
+            var cursor = 0
+            return { lookahead.nextPayload(ofStream: index, cursor: &cursor, from: input) }
+        }
         // What a re-opened context must match (see `StreamSignature`).
         let sourceStreams = Self.streamSignatures(of: input)
         // Open + `find_stream_info` are behind us. On a remote origin this is
@@ -1582,6 +1593,7 @@ final class HLSRemuxer: @unchecked Sendable {
                     heightsOutput: heightsOutput,
                     bridgeProcessing: bridgedAudioProcessing
                 )
+                rendition.silentJOCLookahead = silentJOCLookahead(ofStream: Int(route.index))
                 rendition.onObjectAudioSettled = { [weak self] finding in
                     self?.recordObjectAudio(finding)
                 }
@@ -2300,6 +2312,9 @@ final class HLSRemuxer: @unchecked Sendable {
         /// produced segment sits exactly where the planned playlist put it.
         func reanchor(to anchor: Int) throws {
             guard let plannedPlan else { return }
+            // Read at the position this seek leaves (or, after a re-open, from
+            // a context that is gone).
+            lookahead.discard()
             let target = plannedPlan.entries[anchor].startPTS
             // An ASS sign that started before the anchor lives in a cluster
             // the seek skips, and libass only knows packets it was handed —
@@ -2550,7 +2565,7 @@ final class HLSRemuxer: @unchecked Sendable {
                 // coordinated reader's URL loading, a host's
                 // `PrismCoreInput` — would otherwise live until the film ends.
                 // That is how 3.2.1 reached Jetsam on an Apple TV.
-                let readResult = autoreleasepool { av_read_frame(input, packet) }
+                let (readResult, ioError) = autoreleasepool { lookahead.read(from: input, into: packet) }
                 // A demuxer does not always report a failed read. Matroska
                 // resyncs to the next cluster and reads on, so the call
                 // succeeds with a hole behind it — measured on the 30 s
@@ -2561,7 +2576,9 @@ final class HLSRemuxer: @unchecked Sendable {
                 // muxing it. The sequential shape keeps its old behaviour: it
                 // cannot repair anything, and the latched error still ends it
                 // at the end.
-                let latchedReadError = plannedPlan != nil ? input.pointee.pb?.pointee.error ?? 0 : 0
+                // As it stood after this packet's read, not now: a held packet
+                // is sound even when a read past it has failed since.
+                let latchedReadError = plannedPlan != nil ? ioError : 0
                 if readResult == swift_AVERROR_EOF(), latchedReadError >= 0 {
                     reachedEOF = true
                     break
@@ -2830,7 +2847,8 @@ final class HLSRemuxer: @unchecked Sendable {
                         muxedAtmosSettled = true
                         if muxedAtmosComplexityIndex != nil, servedTimelineBase == nil {
                             muxedSilentJOCProbe = SilentJOCProbe(
-                                sampleRate: muxedAtmosTrack.sampleRate, channelCount: muxedAtmosTrack.channelCount
+                                sampleRate: muxedAtmosTrack.sampleRate, channelCount: muxedAtmosTrack.channelCount,
+                                lookahead: silentJOCLookahead(ofStream: muxedAtmosTrack.streamIndex)
                             )
                         }
                         recordObjectAudio(

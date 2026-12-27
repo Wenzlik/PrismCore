@@ -10,6 +10,22 @@ source-compatible.)
 
 ### Fixed
 
+- **Silent E-AC-3 JOC behind a silent intro.** The probe that drops a JOC
+  declaration AudioToolbox decodes as silence saw only the head segment
+  (~2 s), so a film opening on silence was never judged and could play mute to
+  the end. When the head leaves the question open, the probe now reads on —
+  before the init segment is written, up to ~20 s of the track or 5 s of
+  reading (checked between reads), whichever ends first. The packets read ahead
+  are held and muxed in their turn (`PacketLookahead`): no seek, no byte read
+  twice, live and unseekable sources included. At most 64 MiB of them stay in
+  memory and the rest, up to 320 MiB in all, waits in a temporary file, so a
+  studio logo at a UHD remux's full bitrate does not cut the ~20 s short. A
+  source too slow to deliver the intro within the 5 s still keeps JOC, as
+  before. A track audible in its head segment reads nothing ahead. A source
+  silent throughout still keeps JOC, and so does one where AudioToolbox output
+  is merely quiet: only output at or below −120 dBFS now counts as its silence,
+  so a slow fade-in is not mistaken for the bug.
+
 - **A caching client no longer replays segments from before an audio-delay
   change.** After `setAudioDelaySeconds` the same segment URL serves new
   bytes, but the loopback server sent every non-playlist response as
