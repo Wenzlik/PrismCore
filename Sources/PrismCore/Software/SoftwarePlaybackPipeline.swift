@@ -101,8 +101,10 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// drain schedules, not to buffer playback (the renderers do that
     /// themselves, and a deep queue here only delays a seek's flush).
     struct Pacing {
-        /// ~0.25 s at 24 fps.
-        var videoDepth = 6
+        /// 0.5 s at 24 fps, 0.2 s at 60: room for a slow frame or a short read
+        /// stall. For large frames `maxPendingVideoBytes` binds first, so this
+        /// costs 4K nothing.
+        var videoDepth = 12
         /// ~0.5–0.7 s of audio, depending on the codec's frame size. Deeper than
         /// video because audio dropouts are far more noticeable than a late
         /// frame, so this is the queue that should be able to ride out a stall.
@@ -115,12 +117,34 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
         /// frame count says. Frames are not a unit of memory: 24 pending
         /// frames is 3 MB of 480p and 600 MB of 4K P010, and the frame-count
         /// cap alone let a UHD source chase audio straight into a jetsam kill.
-        /// 64 MB is ~5 frames of 4K 10-bit, ~20 of 1080p — enough to decouple
-        /// the renderers, which is all this queue is for.
+        /// 64 MB is ~5 frames of 8-bit 4K, ~3 of 10-bit, ~20 of 1080p — enough
+        /// to decouple the renderers, which is all this queue is for.
         var maxPendingVideoBytes = 64 << 20
         /// How much content a seek may decode-and-discard before it gives up
         /// on landing at the target and shows from the keyframe instead.
         var maxSeekDiscardSeconds = 2.0
+    }
+
+    /// Counts video frames handed to the renderer when the clock had already
+    /// passed them: decode or the source did not keep up, and the frame was
+    /// dropped or shown late. Says so at most once per `noticeInterval` — a
+    /// decoder that is too slow is late on every frame.
+    struct LateFrameMonitor {
+        static let noticeInterval: Duration = .seconds(10)
+        private(set) var count = 0
+        private var lastNotice: ContinuousClock.Instant?
+
+        /// The line to log, when one is due.
+        mutating func record(
+            presentationTime: CMTime, clock: CMTime, now: ContinuousClock.Instant = .now
+        ) -> String? {
+            guard presentationTime.isNumeric, clock.isNumeric, presentationTime < clock else { return nil }
+            count += 1
+            if let lastNotice, now - lastNotice < Self.noticeInterval { return nil }
+            lastNotice = now
+            let late = Int(CMTimeGetSeconds(clock - presentationTime) * 1000)
+            return "software video: frame \(late) ms late at the renderer, \(count) late so far"
+        }
     }
 
     /// Called on the feed queue whenever `state` changes. Set before `load`.
@@ -202,6 +226,36 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// entry's `streamIndex`.
     public var sourceInfo: SourceInfo? {
         stateLock.withLock { storedSourceInfo }
+    }
+
+    /// What to ask the panel for before `play()` — this path's counterpart of
+    /// `PrismCoreSession.displayCriteria`. `nil` before `load`, and for a
+    /// source without video. tvOS hosts hand it to `DisplayCriteriaController`.
+    ///
+    /// Not `sourceInfo`'s own numbers, in two ways. An interlaced source is
+    /// deinterlaced at field rate, so 25i asks for 50 Hz and 29.97i for 59.94:
+    /// a panel matched to the source rate would drop every other frame. And
+    /// Dolby Vision is never asked for, because decoded pixel buffers carry no
+    /// RPU: a Dolby Vision source gets its base layer's range.
+    public func displayCriteria(for display: DisplayCapabilities) -> DisplayCriteriaChoice? {
+        sourceInfo?.video.map { Self.displayCriteria(for: $0, display: display) }
+    }
+
+    static func displayCriteria(
+        for video: VideoTrackInfo, display: DisplayCapabilities
+    ) -> DisplayCriteriaChoice {
+        var frameRate = video.frameRate
+        // The declared order, like `makeDecoders`: it is what engages the
+        // deinterlacer. Progressive frames in interlaced carriage come out at
+        // the source rate and sit evenly on twice it.
+        if video.codedFieldOrder.isInterlaced,
+           let doubled = frameRate.flatMap({ StandardFrameRate.matching($0) })?.doubled {
+            frameRate = doubled.value
+        }
+        return .forSource(
+            dynamicRange: video.dynamicRange, declaredDolbyVision: nil,
+            display: display, frameRate: frameRate
+        )
     }
 
     /// The audio tracks `selectAudioTrack(streamIndex:)` will accept: every
@@ -417,11 +471,12 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     private var videoStreamIndex: Int32 = -1
     private var audioStreamIndex: Int32 = -1
 
-    private var pendingVideo: [CMSampleBuffer] = []
+    private(set) var pendingVideo: [CMSampleBuffer] = []
     /// Decoded bytes held in `pendingVideo`, kept alongside so the byte cap
     /// is one comparison rather than a walk of the queue per packet.
     private var pendingVideoBytes = 0
     private var pendingAudio: [CMSampleBuffer] = []
+    private(set) var lateVideoFrames = LateFrameMonitor()
     /// Set while the system reports memory pressure: the pending window
     /// shrinks to the minimum that still decouples the renderers, and the
     /// pixel pool is flushed of its idle buffers. Restored on `.normal`.
@@ -959,9 +1014,11 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// user asked, not where the GOP happened to start. `seekDiscardOrigin`
     /// bounds the window (see `acceptVideo`).
     private func beginDiscarding(upTo target: CMTime) {
-        // `<` semantics on a `<=` comparison: one microsecond back, so the frame
-        // exactly at the target survives.
-        discardVideoUpTo = target - CMTime(value: 1, timescale: 1_000_000)
+        // Set back so the frame at the target survives. By how much is the
+        // decoder's to say: its frame grid may stamp a frame half a source tick
+        // before the container time a chapter or a host names it by, which is
+        // 0.5 ms in Matroska and 5 ms in a 1/100 time base.
+        discardVideoUpTo = target - (videoDecoder?.seekMargin ?? .zero)
         discardAudioBefore = target
         seekDiscardOrigin = nil
         discardIsBounded = true
@@ -1353,15 +1410,16 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                 // directly, `bwdif deint=interlaced` still passes progressive
                 // frames through untouched, so over-engaging costs the
                 // hardware route, never correctness.
-                let fieldOrder = stream.pointee.codecpar.pointee.field_order
-                let declaredInterlaced = fieldOrder == AV_FIELD_TT
-                    || fieldOrder == AV_FIELD_BB
-                    || fieldOrder == AV_FIELD_TB
-                    || fieldOrder == AV_FIELD_BT
+                let declaredInterlaced = VideoTrackInfo.CodedFieldOrder(
+                    stream.pointee.codecpar.pointee.field_order
+                ).isInterlaced
+                let startTime = stream.pointee.start_time
                 videoDecoder = try SoftwareVideoDecoder(
                     codecpar: stream.pointee.codecpar,
                     timeBase: stream.pointee.time_base,
                     averageFrameRate: stream.pointee.avg_frame_rate,
+                    realFrameRate: stream.pointee.r_frame_rate,
+                    startTime: startTime == swift_AV_NOPTS_VALUE() ? nil : startTime,
                     allowHardware: allowHardwareDecode,
                     deinterlace: declaredInterlaced
                 )
@@ -1474,6 +1532,12 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
             pendingVideo.removeFirst()
             pendingVideoBytes = max(0, pendingVideoBytes - Self.decodedByteCount(of: next))
             let pts = CMSampleBufferGetPresentationTimeStamp(next)
+            // Only under a running clock: paused, and through a seek's refill,
+            // the clock is parked and nothing can be late.
+            if timeline.rate != 0,
+               let notice = lateVideoFrames.record(presentationTime: pts, clock: timeline.currentTime) {
+                PrismCoreLog.notice(notice)
+            }
             if pts.isValid, !lastEnqueuedVideoPTS.isValid || pts > lastEnqueuedVideoPTS {
                 lastEnqueuedVideoPTS = pts
             }

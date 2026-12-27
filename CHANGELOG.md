@@ -11,7 +11,40 @@ source-compatible.)
 Adds one `PlaybackEvent` case (`audioRenditionFailed`): a host that switches
 over the events without a `default` has to handle it.
 
+### Added
+
+- **`SoftwarePlaybackPipeline.displayCriteria(for:)`**, the software path's
+  counterpart of `PrismCoreSession.displayCriteria`. It asks for the rate the
+  path puts out (50 Hz for 25i, 59.94 for 29.97i, since deinterlacing runs at
+  field rate) and never for Dolby Vision, which this path does not carry.
+
+### Changed
+
+- The software path keeps up to 12 decoded frames pending instead of 6 (0.5 s
+  at 24 fps), still within 64 MiB. Frames that reach the renderer behind the
+  clock are counted, and logged at most every 10 s.
+
 ### Fixed
+
+- **Deinterlaced video on the software path ran at half speed.** The
+  deinterlacers stamp their output in half the stream's time base; the
+  timestamps were read in the stream's, so every one was doubled against the
+  clock and the audio.
+- **Uneven frames on the software path.** Matroska's millisecond timestamps
+  went to the display layer as 41/42 ms steps. Streams of a standard rate are
+  now stamped on its exact frame grid, as the remux path has done; deinterlaced
+  ones on twice the rate where that is standard too (50, 59.94, 60). No frame
+  moves by more than half a source tick. A seek to a frame's container time
+  still lands on that frame.
+- **Rounded frame rates kept their jitter.** A container that says 23.98 or
+  23.97 got a 23.976 Hz panel but no frame grid, whose tolerance was tighter
+  than the display's. Both now use the same one (4.5e-4, under half the
+  24 / 23.976 gap).
+- **An unknown frame rate asked the panel for exactly 24 Hz**, which repeats a
+  frame every 42 s of 23.976 fps film. The fallback is now 24000/1001. A video
+  stream that states no rate at all has it measured by the probe from its packet
+  timestamps, when they name one standard rate; other sources read nothing
+  extra.
 
 - **A corrupt audio packet no longer ends the session.** `AudioBridge` threw
   on the first DTS/AAC/… packet its decoder refused. A packet answered with

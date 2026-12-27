@@ -151,6 +151,36 @@ struct DisplayCriteriaChoiceTests {
             display: display(hdr: true, dv: false), frameRate: nil
         )
         #expect(choice.refreshRate == nil)
+        // What the panel is asked for then: film's 24000/1001, not 24.
+        #expect(DisplayCriteriaLogic.refreshRate(for: choice) == Float(24000.0 / 1001))
+        #expect(DisplayCriteriaLogic.refreshRate(for: .init(target: .sdr, refreshRate: 25)) == 25)
+    }
+
+    @Test("The software path asks for the rate it puts out, and never for Dolby Vision")
+    func softwarePathCriteria() {
+        func choice(
+            _ frameRate: Double?, _ order: VideoTrackInfo.CodedFieldOrder, _ range: DynamicRange = .sdr,
+            _ dolbyVision: DolbyVisionConfiguration? = nil
+        ) -> DisplayCriteriaChoice {
+            let video = VideoTrackInfo(
+                streamIndex: 0, codecName: "h264", profileName: nil, profile: 0, level: 0,
+                width: 1920, height: 1080, sampleAspectRatio: nil, bitDepth: nil,
+                colorPrimariesName: nil, colorTransferName: nil, colorSpaceName: nil, isBT2020: false,
+                frameRate: frameRate, frameRateSource: .averageFrameRate, fieldOrder: .unknown,
+                hevcConfiguration: nil, avcConfiguration: nil, av1Configuration: nil, nalUnitLengthSize: nil,
+                dolbyVision: dolbyVision, dynamicRange: range, copyability: .unsupported, codedFieldOrder: order
+            )
+            return SoftwarePlaybackPipeline.displayCriteria(for: video, display: display(hdr: true, dv: true))
+        }
+        #expect(choice(25, .tt).refreshRate == 50)
+        #expect(choice(30000.0 / 1001, .bt).refreshRate == Float(60000.0 / 1001))
+        #expect(choice(25, .progressive).refreshRate == 25)
+        #expect(choice(25, .unknown).refreshRate == 25)
+        // Twice film is no standard rate, so the source's own stays.
+        #expect(choice(24000.0 / 1001, .tt).refreshRate == Float(24000.0 / 1001))
+        #expect(choice(nil, .tt).refreshRate == nil)
+        #expect(choice(24, .progressive, .pq, p81).target == .hdr10)
+        #expect(choice(24, .progressive, .hlg, p84).target == .hlg)
     }
 }
 

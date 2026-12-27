@@ -238,6 +238,67 @@ struct SoftwarePlaybackPipelineTests {
         #expect(timeline.currentTime == firstVideoPTS)
     }
 
+    @Test("The pending video queue holds half a second of film, and large frames stop at the byte cap")
+    func pendingVideoDepth() throws {
+        let defaults = SoftwarePlaybackPipeline.Pacing()
+        #expect(defaults.videoDepth == 12)
+        #expect(defaults.maxPendingVideoBytes == 64 << 20)
+
+        func pendingFrames(_ pacing: SoftwarePlaybackPipeline.Pacing) throws -> Int {
+            let (pipeline, video, _, _) = makePipeline(pacing: pacing)
+            video.isBlocked = true
+            try pipeline.load(url: try fixture("vp9.webm"))
+            defer { pipeline.stop() }
+            pipeline.waitForFeedQueue()
+            return pipeline.pendingVideo.count
+        }
+        let full = try pendingFrames(defaults)
+        #expect(full >= 12 && full <= 14, "\(full) frames pending")
+        // 320×180 NV12 is at least 86 400 bytes a frame: the third crosses it.
+        var capped = defaults
+        capped.maxPendingVideoBytes = 200_000
+        let few = try pendingFrames(capped)
+        #expect(few >= 1 && few <= 3, "\(few) frames pending under the byte cap")
+    }
+
+    @Test("Frames enqueued behind a running clock are counted; a parked clock makes none late")
+    func lateFramesAreCounted() throws {
+        let (pipeline, video, _, timeline) = makePipeline()
+        try pipeline.load(url: try fixture("vp9.webm"))
+        defer { pipeline.stop() }
+        pipeline.play()
+        pipeline.waitForFeedQueue()
+        #expect(pipeline.lateVideoFrames.count == 0)
+
+        // The clock ran ahead of the decoder.
+        let before = video.enqueued.count
+        timeline.setRate(1, time: CMTime(seconds: 100, preferredTimescale: 600))
+        video.playOut()
+        let late = video.enqueued.count - before
+        #expect(late > 0 && pipeline.lateVideoFrames.count == late)
+
+        // The same frames with the clock stopped are not late.
+        timeline.setRate(0, time: timeline.currentTime)
+        video.playOut()
+        #expect(video.enqueued.count > before + late)
+        #expect(pipeline.lateVideoFrames.count == late)
+    }
+
+    @Test("Late frames are logged at most once per interval, all of them counted")
+    func lateFrameNoticesAreRateLimited() {
+        var monitor = SoftwarePlaybackPipeline.LateFrameMonitor()
+        let start = ContinuousClock.now
+        let clock = CMTime(value: 1000, timescale: 1000)
+        let behind = CMTime(value: 900, timescale: 1000)
+        #expect(monitor.record(presentationTime: clock, clock: clock, now: start) == nil, "due now is not late")
+        #expect(monitor.record(presentationTime: .invalid, clock: clock, now: start) == nil)
+        #expect(monitor.count == 0)
+        #expect(monitor.record(presentationTime: behind, clock: clock, now: start) != nil)
+        #expect(monitor.record(presentationTime: behind, clock: clock, now: start + .seconds(9)) == nil)
+        #expect(monitor.record(presentationTime: behind, clock: clock, now: start + .seconds(10)) != nil)
+        #expect(monitor.count == 3)
+    }
+
     @Test("play() starts the master clock, pause() stops it where it was")
     func transportDrivesTheClock() throws {
         let (pipeline, _, _, timeline) = makePipeline()

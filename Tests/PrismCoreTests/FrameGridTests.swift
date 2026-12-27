@@ -42,14 +42,97 @@ struct FrameGridTests {
         #expect(StandardFrameRate.detect(average: rate(15, 1), real: none) == nil)
         // Two standard rates disagreeing (telecine flags, field rates).
         #expect(StandardFrameRate.detect(average: rate(24000, 1001), real: rate(30000, 1001)) == nil)
-        // A measured average (2 s of ms timestamps) never picks the grid…
-        #expect(StandardFrameRate.detect(average: rate(2399, 100), real: none) == nil)
-        // …but names the display rate, on the right side of the 24 / 23.976 gap.
-        let display = StandardFrameRate.displayTolerance
-        #expect(StandardFrameRate.detect(average: rate(2399, 100), real: none, tolerance: display)
-            == StandardFrameRate(24, 1))
-        #expect(StandardFrameRate.detect(average: rate(23977, 1000), real: none, tolerance: display) == Self.ntsc24)
-        #expect(StandardFrameRate.detect(average: rate(23988, 1000), real: none, tolerance: display) == nil)
+        // Rounded and measured rates name the standard one for the grid and the
+        // display alike, on the right side of the 24 / 23.976 gap…
+        for rounded in [rate(2398, 100), rate(2397, 100), rate(23977, 1000)] {
+            #expect(StandardFrameRate.detect(average: rounded, real: none) == Self.ntsc24, "\(rounded)")
+            #expect(StandardFrameRate.detect(average: none, real: rounded) == Self.ntsc24, "\(rounded)")
+        }
+        #expect(StandardFrameRate.detect(average: rate(2399, 100), real: none) == StandardFrameRate(24, 1))
+        // …and a rate in the middle of the gap names neither.
+        #expect(StandardFrameRate.detect(average: rate(23988, 1000), real: none) == nil)
+        // A rounded second opinion is still an opinion.
+        #expect(StandardFrameRate.detect(average: rate(24, 1), real: rate(2398, 100)) == nil)
+        #expect(StandardFrameRate.detect(average: none, real: rate(1000, 1)) == nil)
+    }
+
+    @Test("A deinterlacer's output rate is twice the source's, or nothing")
+    func fieldRates() {
+        func rate(_ num: Int32, _ den: Int32) -> AVRational { AVRational(num: num, den: den) }
+        let none = rate(0, 1)
+        #expect(StandardFrameRate.detectFieldRate(average: rate(25, 1), real: rate(25, 1)) == StandardFrameRate(50, 1))
+        #expect(StandardFrameRate.detectFieldRate(average: rate(30000, 1001), real: none) == StandardFrameRate(60000, 1001))
+        #expect(StandardFrameRate.detectFieldRate(average: rate(30, 1), real: none) == StandardFrameRate(60, 1))
+        // r_frame_rate naming the fields agrees with an average naming the frames.
+        #expect(StandardFrameRate.detectFieldRate(average: rate(25, 1), real: rate(50, 1)) == StandardFrameRate(50, 1))
+        // No standard rate at twice film, nor past 60; telecine flags stay ambiguous.
+        for source in [rate(24000, 1001), rate(24, 1), rate(50, 1), rate(60000, 1001), rate(60, 1)] {
+            #expect(StandardFrameRate.detectFieldRate(average: source, real: none) == nil, "\(source)")
+        }
+        #expect(StandardFrameRate.detectFieldRate(average: rate(30000, 1001), real: rate(24000, 1001)) == nil)
+    }
+
+    @Test("A stream that states no rate is measured from its timestamps, or left unknown")
+    func measuredRates() {
+        // Decode order with three B-frames, as packets arrive.
+        let order = [Int64(0)] + (0..<33).flatMap { g in [4, 2, 1, 3].map { Int64(g * 4 + $0) } }
+        for rate in StandardFrameRate.all {
+            for den in [Int32(1000), 90_000] {
+                let timeBase = AVRational(num: 1, den: den)
+                let timestamps = order.map { frame in
+                    Int64((Double(frame) * Double(den) / rate.value).rounded())
+                }
+                // What the probe does: ask after every packet. No prefix may
+                // name a wrong rate, and the whole run has to name the right one.
+                for count in 0...timestamps.count {
+                    let measured = StandardFrameRate.measured(
+                        timestamps: Array(timestamps.prefix(count)), timeBase: timeBase
+                    )
+                    #expect(measured == nil || measured == rate, "\(rate) at \(count) of 1/\(den)")
+                }
+                #expect(StandardFrameRate.measured(timestamps: timestamps, timeBase: timeBase) == rate, "\(rate) 1/\(den)")
+            }
+        }
+        // One second of milliseconds cannot tell 24 from 23.976.
+        let short = (Int64(0)..<24).map { Self.milliseconds(frame: $0, rate: Self.ntsc24) }
+        #expect(StandardFrameRate.measured(timestamps: short, timeBase: Self.milliseconds) == nil)
+        // Non-standard and variable rates.
+        #expect(StandardFrameRate.measured(timestamps: (0..<72).map { $0 * 6000 }, timeBase: AVRational(num: 1, den: 90_000)) == nil)
+        let variable = (Int64(0)..<72).map { $0 * 40 + ($0 % 5 == 0 ? 15 : 0) }
+        #expect(StandardFrameRate.measured(timestamps: variable, timeBase: Self.milliseconds) == nil)
+        #expect(StandardFrameRate.measured(timestamps: [], timeBase: Self.milliseconds) == nil)
+    }
+
+    /// Swift traps on overflow, so before the check each of these took the
+    /// process down with it.
+    @Test("Timestamps at the ends of 64 bits are refused, never a trap")
+    func extremeTimestamps() {
+        let run = Array(Int64(1)...23)
+        let corrupt: [[Int64]] = [
+            [Int64.min + 1] + run,
+            run + [Int64.min + 1],
+            [Int64.min] + run,
+            [Int64.min + 1, Int64.max],
+            [Int64.min + 1] + run + [Int64.max],
+            Array((Int64.min + 1)...(Int64.min + 24)) + Array((Int64.max - 23)...Int64.max),
+        ]
+        for timestamps in corrupt {
+            for den in [Int32(24), 1000, 90_000] {
+                let timeBase = AVRational(num: 1, den: den)
+                #expect(StandardFrameRate.measured(timestamps: timestamps, timeBase: timeBase) == nil, "\(timestamps)")
+            }
+        }
+
+        // The same timestamps on a stream that does state its rate.
+        for start in [Int64(0), 7, -7] {
+            let grid = FrameGrid(rate: Self.ntsc24, sourceTimeBase: Self.milliseconds, startTime: start)!
+            for ticks in [Int64.min + 1, Int64.max, Int64.max / 24, Int64.min / 24] {
+                let exact = av_rescale_q(ticks, grid.sourceTimeBase, grid.outputTimeBase)
+                #expect(grid.timestamp(ticks) == exact)
+                #expect(grid.duration(ticks) == (ticks > 0 ? exact : ticks))
+            }
+        }
+        #expect(FrameGrid(rate: Self.ntsc24, sourceTimeBase: Self.milliseconds, startTime: Int64.max) == nil)
     }
 
     @Test("Every rate's frame is a whole number of ticks")
@@ -114,6 +197,26 @@ struct FrameGridTests {
                 if grid.timestamp(source) != n * step { break }
             }
         }
+    }
+
+    @Test("59.94 fps fields in half milliseconds land on the grid a whole-millisecond source allows")
+    func deinterlacedFieldsSnap() {
+        let frames = StandardFrameRate(30000, 1001)
+        let grid = FrameGrid(
+            rate: StandardFrameRate(60000, 1001), sourceTimeBase: AVRational(num: 1, den: 2000),
+            startTime: 0, roundingTicks: 2
+        )!
+        #expect(grid.outputTimeBase.den == 60000 && grid.ticksPerFrame == 1001)
+        for n in Int64(0)..<20_000 {
+            // What yadif stamps: twice the frame's time, then the sum of its
+            // own and the next frame's, both counted in half ticks.
+            let own = Self.milliseconds(frame: n, rate: frames)
+            let next = Self.milliseconds(frame: n + 1, rate: frames)
+            #expect(grid.timestamp(2 * own) == 2 * n * 1001, "frame \(n)")
+            #expect(grid.timestamp(own + next) == (2 * n + 1) * 1001, "second field of \(n)")
+            if grid.timestamp(own + next) != (2 * n + 1) * 1001 { break }
+        }
+        #expect(grid.duration(33) == 1001 && grid.duration(66) == 2002)
     }
 
     @Test("The grid is anchored on the stream's start, not on zero")
