@@ -8,8 +8,15 @@ source-compatible.)
 
 ## [Unreleased]
 
-Adds one `PlaybackEvent` case (`audioRenditionFailed`): a host that switches
-over the events without a `default` has to handle it.
+## [4.0.12] — 2026-12-27
+
+Source-compatible: no existing API changed. An expired redirect target is
+followed afresh, the sweep and the loopback caching headers are fixed, a silent
+E-AC-3 JOC track is caught behind a silent intro, corrupt packets and failing
+audio renditions no longer end playback, and the software path keeps an even
+frame cadence (#212–#216). New: `SoftwarePlaybackPipeline.displayCriteria(for:)`
+and one `PlaybackEvent` case, `PlaybackEvent.audioRenditionFailed` — a host that
+switches over the events without a `default` has to handle it.
 
 ### Added
 
@@ -4571,7 +4578,8 @@ HTTP server, with:
 - **Software path** — libavcodec into `AVSampleBufferDisplayLayer` for the video
   AVPlayer cannot decode at all.
 
-[Unreleased]: https://github.com/Wenzlik/PrismCore/compare/4.0.11...HEAD
+[Unreleased]: https://github.com/Wenzlik/PrismCore/compare/4.0.12...HEAD
+[4.0.12]: https://github.com/Wenzlik/PrismCore/compare/4.0.11...4.0.12
 [4.0.11]: https://github.com/Wenzlik/PrismCore/compare/4.0.10...4.0.11
 [4.0.10]: https://github.com/Wenzlik/PrismCore/compare/4.0.9...4.0.10
 [4.0.9]: https://github.com/Wenzlik/PrismCore/compare/4.0.8...4.0.9
