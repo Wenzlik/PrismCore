@@ -6,8 +6,18 @@ import Libavutil
 /// probe reads and playback reads use the same per-origin admission policy.
 /// This is for finite files, not nested HLS playlists or unbounded live feeds.
 final class HTTPRangeInput {
+    /// What the host asked for. A redirect only moves `url`/`headers`: a
+    /// presigned target expires while the film plays, and this pair is the
+    /// only way to be handed a fresh one.
+    private let originalURL: URL
+    private let originalHeaders: [String: String]
+    /// Where requests go now: the original pair, or the redirect target it
+    /// led to (without the caller's headers once that crossed an origin).
     private var url: URL
     private var headers: [String: String]
+    /// A flag rather than `url != originalURL`: a chain that comes back to
+    /// the original address through another origin has lost its headers.
+    private var followedRedirect = false
     private let interrupted: () -> Bool
     /// Fill only while the origin has nothing else in flight
     /// (`HTTPOriginCoordinator.acquireYielding`). For a reader nobody is
@@ -147,6 +157,8 @@ final class HTTPRangeInput {
         self.now = now
         self.prewarmStore = prewarmStore
         self.yieldsToPlayback = yieldsToPlayback
+        self.originalURL = url
+        self.originalHeaders = headers
         self.url = url
         self.headers = headers
         self.interrupted = interrupted
@@ -241,7 +253,12 @@ final class HTTPRangeInput {
     private func fillUnpooled() throws {
         let deadline = ProcessInfo.processInfo.systemUptime + 30
         let cancelled = { [self] in interrupted() || ProcessInfo.processInfo.systemUptime >= deadline }
-        for _ in 0..<8 {
+        // Per fill, so a film can outlive any number of expiries while one
+        // fill never goes back to the original address twice.
+        var triedOriginal = false
+        var attemptsLeft = 8
+        while attemptsLeft > 0 {
+            attemptsLeft -= 1
             guard !cancelled() else { throw Failure.request }
             let origin = HTTPOriginCoordinator.origin(url)
             let admitted = yieldsToPlayback
@@ -316,6 +333,22 @@ final class HTTPRangeInput {
                     headers.removeAll()
                 }
                 url = next
+                followedRedirect = true
+                continue
+            }
+            // A redirect target refusing us is most likely a presigned URL
+            // that expired, and only the original address can issue another.
+            // Not latched: these codes read as permanent, and nothing has
+            // been refused until the original request has had its say.
+            // `validator` and `length` stay, so a fresh target serving
+            // another version still fails below instead of being mixed in.
+            if followedRedirect, !triedOriginal, [401, 403, 404, 410].contains(status) {
+                triedOriginal = true
+                url = originalURL
+                headers = originalHeaders
+                followedRedirect = false
+                // The way back may be as long a chain as the first one was.
+                attemptsLeft = 8
                 continue
             }
             // Only 4xx/5xx: a bare 200 here means a server that ignored the
