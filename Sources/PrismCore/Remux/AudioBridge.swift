@@ -66,6 +66,11 @@ import Libswresample
 final class AudioBridge {
     private(set) var progress = AudioBridgeProgress()
     var onProgress: ((AudioBridgeProgress) -> Void)?
+    /// Refused packets in a row before the bridge gives its track up: about
+    /// ten seconds of DTS. A damaged stretch shorter than that costs only
+    /// itself, and a skipped packet costs nothing to skip.
+    static let corruptPacketLimit = 1_000
+    private var corruption = CorruptPacketRun(label: "audio bridge", limit: AudioBridge.corruptPacketLimit)
 
     enum Failure: Error, CustomStringConvertible {
         /// FFmpeg was built without the bridge's target encoder. Nothing the
@@ -580,6 +585,7 @@ final class AudioBridge {
         virtualizer?.reset()
         chunker.reset()
         clock.reset()
+        corruption.endRun()
         try reopenEncoderIfItKeepsFrames()
     }
 
@@ -684,19 +690,30 @@ final class AudioBridge {
         progress.encoderFrameSamples = Int(encoderCtx?.pointee.frame_size ?? 0)
         defer { onProgress?(progress) }
         let sendResult = avcodec_send_packet(decoderCtx, packet)
+        // `avcodec_send_packet` already decodes, so a corrupt packet is
+        // refused here as often as in the drain — and is consumed either way.
         if sendResult < 0, sendResult != swift_AVERROR(EAGAIN) {
-            throw FFmpegError(code: sendResult, operation: "avcodec_send_packet(audio)")
+            try skipCorruptPacket(sendResult, "avcodec_send_packet(audio)")
         }
         try drainDecoder(emit: emit)
         // EAGAIN means the decoder still holds output; the drain above cleared
         // it, so the packet is safe to re-offer.
         if sendResult == swift_AVERROR(EAGAIN) {
-            try FFmpegError.check(
-                avcodec_send_packet(decoderCtx, packet),
-                "avcodec_send_packet(audio, retry)"
-            )
+            let retried = avcodec_send_packet(decoderCtx, packet)
+            if retried < 0 { try skipCorruptPacket(retried, "avcodec_send_packet(audio, retry)") }
             try drainDecoder(emit: emit)
         }
+    }
+
+    /// A packet the decoder refused becomes a hole in this track instead of
+    /// the end of it (`CorruptPacketRun`); anything else throws as before.
+    private func skipCorruptPacket(_ code: Int32, _ operation: String) throws {
+        try corruption.skip(code, operation)
+        progress.corruptPackets += 1
+        // The audio that did not come out still takes its time. Most lost
+        // packets are far shorter than the clock's gap tolerance, so without
+        // this each one would pull everything after it earlier for good.
+        clock.expectGap()
     }
 
     /// End of source: drain decoder, resampler, FIFO and encoder in that order.
@@ -832,7 +849,11 @@ final class AudioBridge {
         while true {
             let result = avcodec_receive_frame(decoderCtx, frame)
             if result == swift_AVERROR(EAGAIN) || result == swift_AVERROR_EOF() { return }
-            try FFmpegError.check(result, "avcodec_receive_frame(audio)")
+            if result < 0 {
+                try skipCorruptPacket(result, "avcodec_receive_frame(audio)")
+                continue
+            }
+            corruption.endRun()
             progress.decodedFrames += 1
             defer { av_frame_unref(frame) }
 
@@ -1416,6 +1437,11 @@ struct BridgeClock {
             anchored = true
         }
     }
+
+    /// Input was lost: the next frame's own timestamp re-anchors the counter,
+    /// however short the hole. The position stays known meanwhile, unlike
+    /// after `reset()` — silence may still have to continue from it.
+    mutating func expectGap() { expectedInputPTS = nil }
 
     /// Forget the anchor: the next frame's own timestamp re-anchors the
     /// counter, exactly as the first frame did — what a re-anchored producer

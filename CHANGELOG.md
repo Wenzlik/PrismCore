@@ -8,12 +8,21 @@ source-compatible.)
 
 ## [Unreleased]
 
+Adds one `PlaybackEvent` case (`audioRenditionFailed`): a host that switches
+over the events without a `default` has to handle it.
+
 ### Added
 
 - **`SoftwarePlaybackPipeline.displayCriteria(for:)`**, the software path's
   counterpart of `PrismCoreSession.displayCriteria`. It asks for the rate the
   path puts out (50 Hz for 25i, 59.94 for 29.97i, since deinterlacing runs at
   field rate) and never for Dolby Vision, which this path does not carry.
+
+### Changed
+
+- The software path keeps up to 12 decoded frames pending instead of 6 (0.5 s
+  at 24 fps), still within 64 MiB. Frames that reach the renderer behind the
+  clock are counted, and logged at most every 10 s.
 
 ### Fixed
 
@@ -37,11 +46,71 @@ source-compatible.)
   timestamps, when they name one standard rate; other sources read nothing
   extra.
 
-### Changed
+- **A corrupt audio packet no longer ends the session.** `AudioBridge` threw
+  on the first DTS/AAC/… packet its decoder refused. A packet answered with
+  `AVERROR_INVALIDDATA` is now skipped, counted
+  (`AudioBridgeProgress.corruptPackets`) and logged at every doubling, and the
+  hole keeps its length, so later audio stays in sync. Past 1000 in a row the
+  track is given up.
 
-- The software path keeps up to 12 decoded frames pending instead of 6 (0.5 s
-  at 24 fps), still within 64 MiB. Frames that reach the renderer behind the
-  clock are counted, and logged at most every 10 s.
+- **A failing audio rendition costs that rendition, not the session.** Any
+  error while feeding, cutting, re-anchoring, flushing or finishing one —
+  derived renditions included — disables it for good, answers its pending and
+  future segments at once instead of letting them wait, and is reported as
+  `PlaybackEvent.audioRenditionFailed`. Muxed audio is dropped the same way
+  once its init segment has been served.
+
+- **A corrupt packet no longer costs the software path its hardware decoder,
+  or playback.** `SoftwareVideoDecoder` and `SoftwareAudioDecoder` skip
+  refused packets, up to 300 (video) and 1000 (audio) in a row; hardware
+  decoding is given up only past that or on a real decoder error.
+
+- **`SoftwarePlaybackPipeline` survives a failed read.** It re-opens the
+  source and resumes at the playhead under the planned remux's policy (three
+  attempts a minute, 1/2/4 s apart) instead of going to `.failed`; `stop()`
+  interrupts it at any point. A read error some demuxers report as end of file
+  is no longer taken for the end of the film, and a `PrismCoreInput` factory
+  is now also used when the pipeline has to open a probed source again.
+
+- **Silent E-AC-3 JOC behind a silent intro.** The probe that drops a JOC
+  declaration AudioToolbox decodes as silence saw only the head segment
+  (~2 s), so a film opening on silence was never judged and could play mute to
+  the end. When the head leaves the question open, the probe now reads on —
+  before the init segment is written, up to ~20 s of the track or 5 s of
+  reading (checked between reads), whichever ends first. The packets read ahead
+  are held and muxed in their turn (`PacketLookahead`): no seek, no byte read
+  twice, live and unseekable sources included. At most 64 MiB of them stay in
+  memory and the rest, up to 320 MiB in all, waits in a temporary file, so a
+  studio logo at a UHD remux's full bitrate does not cut the ~20 s short. A
+  source too slow to deliver the intro within the 5 s still keeps JOC, as
+  before. A track audible in its head segment reads nothing ahead. A source
+  silent throughout still keeps JOC, and so does one where AudioToolbox output
+  is merely quiet: only output at or below −120 dBFS now counts as its silence,
+  so a slow fade-in is not mistaken for the bug.
+
+- **A caching client no longer replays segments from before an audio-delay
+  change.** After `setAudioDelaySeconds` the same segment URL serves new
+  bytes, but the loopback server sent every non-playlist response as
+  `max-age=86400, immutable`, so a client's HTTP cache could answer a seek
+  back with the old offset. Every loopback response is now
+  `Cache-Control: no-store`.
+
+- **A crashed session's segments are reclaimed after a minute, not an hour.**
+  The sweep waited an hour even when a directory's `.live` marker was
+  unlocked, which already proves its process is gone — so a relaunch right
+  after a crash or jetsam kept up to 1 GiB on disk. Such a directory now
+  needs to be only 60 s old (`markerGraceAge`), checked before the marker is
+  locked so a session still being created is never touched. Directories
+  without a marker keep the one-hour limit.
+
+- **An expired redirect target no longer ends playback.** With coordinated
+  HTTP, `HTTPRangeInput` kept only the address a redirect led to, so a
+  presigned CDN URL that expired after a long pause (401, 403, 404 or 410)
+  was reported as a permanent refusal. The reader now goes back to the
+  original URL with its original headers and follows the fresh redirect, at
+  most once per range fill. An original URL that refuses directly still
+  fails at once, and a new target must still match the file's length and
+  validator.
 
 ## [4.0.11] — 2026-12-19
 

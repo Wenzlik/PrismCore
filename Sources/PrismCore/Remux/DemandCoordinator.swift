@@ -60,6 +60,8 @@ final class DemandCoordinator: @unchecked Sendable {
     /// rendition boundary that carried no audio. Consulted only on a MISS,
     /// so a later re-anchor that does produce the file is served normally.
     private var unproduciblePaths: Set<String> = []
+    /// Rendition directories switched off for good (`markUnproducible(directory:)`).
+    private var unproducibleDirectories: Set<String> = []
 
     /// How far ahead of the producer a request may point and still be worth
     /// WAITING for instead of re-anchoring. Two segments ≈ 12 s of content —
@@ -370,8 +372,19 @@ final class DemandCoordinator: @unchecked Sendable {
         lock.withLock { unproduciblePaths.removeAll() }
     }
 
+    /// Nothing under `directory` is ever coming again: its audio rendition was
+    /// switched off after an error. Kept apart from the per-slot marks because
+    /// it has to survive `clearUnproducible()` — a new audio offset changes
+    /// which slots carry audio, not whether a dead rendition produces.
+    func markUnproducible(directory: String) {
+        lock.withLock { _ = unproducibleDirectories.insert(directory) }
+    }
+
     func isUnproducible(path: String) -> Bool {
-        lock.withLock { unproduciblePaths.contains(path) }
+        lock.withLock {
+            unproduciblePaths.contains(path)
+                || path.split(separator: "/").first.map { unproducibleDirectories.contains(String($0)) } == true
+        }
     }
 
     /// Production DID write `path` after all (a re-anchor landed on audio the
