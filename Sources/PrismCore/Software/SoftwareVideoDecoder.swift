@@ -154,6 +154,10 @@ final class SoftwareVideoDecoder {
     private let fieldRate: StandardFrameRate?
     /// `AVStream.start_time`: where the grid's frame 0 is.
     private let startTime: Int64?
+    /// How far back from a seek target frames must be kept, so the frame whose
+    /// container time the target is survives: what the grid may stamp it early
+    /// by, plus a microsecond because the discard drops a frame AT its limit.
+    let seekMargin: CMTime
 
     /// Kept so a hardware failure can rebuild the context in software mode.
     /// Optional only because `avcodec_parameters_free` takes a double pointer.
@@ -212,6 +216,13 @@ final class SoftwareVideoDecoder {
         self.frameGrid = StandardFrameRate.detect(average: averageFrameRate, real: realFrameRate).flatMap {
             FrameGrid(rate: $0, sourceTimeBase: timeBase, startTime: startTime)
         }
+        // The filter's own grid is built with its graph, which a seek tears
+        // down. Its window is one tick of the stream too (`roundingTicks`), so
+        // the field rate on the stream's time base gives the same lead.
+        let outputGrid = deinterlace
+            ? fieldRate.flatMap { FrameGrid(rate: $0, sourceTimeBase: timeBase, startTime: startTime) }
+            : frameGrid
+        self.seekMargin = (outputGrid?.maximumLead ?? .zero) + CMTime(value: 1, timescale: 1_000_000)
         // Deinterlacing only forfeits hardware decode when the deinterlacer
         // itself is CPU-only. With the VideoToolbox filter available there is
         // nothing to give up.

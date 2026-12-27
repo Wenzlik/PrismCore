@@ -1,4 +1,5 @@
 import Foundation
+import CoreMedia
 import Libavformat
 import Libavutil
 
@@ -205,6 +206,13 @@ struct FrameGrid {
             rate: rate, sourceTimeBase: stream.pointee.time_base,
             startTime: start == swift_AV_NOPTS_VALUE() ? nil : start
         )
+    }
+
+    /// How far before its container time `timestamp` may stamp a frame: half
+    /// the tick the source was rounded to. Whoever compares the grid's times
+    /// with a time named by the container (a seek target) allows for this much.
+    var maximumLead: CMTime {
+        CMTime(value: tolerance / 2, timescale: outputTimeBase.den)
     }
 
     /// Whether the grid's arithmetic can take this output tick. Timestamps come

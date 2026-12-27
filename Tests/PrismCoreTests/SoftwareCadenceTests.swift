@@ -148,6 +148,46 @@ struct SoftwareCadenceTests {
         #expect(timeline.currentTime == CMSampleBufferGetPresentationTimeStamp(first))
     }
 
+    /// A 1/100 time base writes frame 3 (125 ms) as 130 ms. With a fixed 1 ms
+    /// allowance the seek threw that frame away and showed the next one.
+    @Test("A seek allows for half a source tick, however coarse the time base", arguments: [false, true])
+    func seekToContainerTimeInCoarseTimeBase(startingThere: Bool) throws {
+        let video = RecordingVideoSink()
+        let timeline = RecordingTimeline()
+        let pipeline = SoftwarePlaybackPipeline(
+            videoSink: video, audioSink: RecordingAudioSink(), timeline: timeline, allowHardwareDecode: false
+        )
+        let target = CMTime(value: 130, timescale: 1000)
+        let source = try fixture("h264_24fps_timebase100.mp4")
+        try pipeline.load(url: source, startAt: startingThere ? target : nil)
+        defer { pipeline.stop() }
+        if !startingThere { pipeline.seek(to: target) }
+        pipeline.waitForFeedQueue()
+        #expect(timeline.currentTime == CMTime(value: 125, timescale: 1000))
+        #expect(presentationTimes(video.enqueued).first == CMTime(value: 125, timescale: 1000))
+    }
+
+    @Test("The seek margin is half a stream tick on a grid, deinterlaced or not, and next to nothing without one")
+    func seekMargin() throws {
+        try withVideoStream(of: "h264_interlaced.mkv") { _, stream in
+            func margin(_ den: Int32, _ rate: AVRational, deinterlace: Bool) throws -> CMTime {
+                let decoder = try SoftwareVideoDecoder(
+                    codecpar: stream.pointee.codecpar, timeBase: AVRational(num: 1, den: den),
+                    averageFrameRate: rate, allowHardware: false, deinterlace: deinterlace
+                )
+                defer { decoder.close() }
+                return decoder.seekMargin
+            }
+            let microsecond = CMTime(value: 1, timescale: 1_000_000)
+            let pal = AVRational(num: 25, den: 1)
+            for deinterlace in [false, true] {
+                #expect(try margin(100, pal, deinterlace: deinterlace) == CMTime(value: 5, timescale: 1000) + microsecond)
+                #expect(try margin(1000, pal, deinterlace: deinterlace) == CMTime(value: 1, timescale: 2000) + microsecond)
+                #expect(try margin(100, AVRational(num: 2350, den: 100), deinterlace: deinterlace) == microsecond)
+            }
+        }
+    }
+
     /// The measurement reads packets from the context a session adopts, and the
     /// session's caption scout reads from it next. On a clip shorter than the
     /// measurement that left the scout nothing, and CC1 was gone for good.

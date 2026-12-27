@@ -832,11 +832,11 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// user asked, not where the GOP happened to start. `seekDiscardOrigin`
     /// bounds the window (see `acceptVideo`).
     private func beginDiscarding(upTo target: CMTime) {
-        // `<` semantics on a `<=` comparison, one millisecond back, so the frame
-        // at the target survives. Not a microsecond: the frame grid may stamp a
-        // frame half a source tick (0.5 ms in Matroska) before the container
-        // time a chapter or a host names it by.
-        discardVideoUpTo = target - CMTime(value: 1, timescale: 1000)
+        // Set back so the frame at the target survives. By how much is the
+        // decoder's to say: its frame grid may stamp a frame half a source tick
+        // before the container time a chapter or a host names it by, which is
+        // 0.5 ms in Matroska and 5 ms in a 1/100 time base.
+        discardVideoUpTo = target - (videoDecoder?.seekMargin ?? .zero)
         discardAudioBefore = target
         seekDiscardOrigin = nil
         discardIsBounded = true
