@@ -41,7 +41,11 @@ import Libavutil
 ///
 /// Timestamps are the stream's own, rescaled to `CMTime` on the stream time
 /// base: the pipeline's synchronizer is the master clock and both renderers
-/// must be on one timeline, so a zero-based video axis is not an option.
+/// must be on one timeline, so a zero-based video axis is not an option. A
+/// stream of a standard rate is stamped on that rate's exact frame grid
+/// (`FrameGrid`), as the remux path does: Matroska's 41/42 ms steps would
+/// otherwise reach the display layer as uneven frames. The grid never moves a
+/// frame by more than half a source tick, so the clock and audio are unaffected.
 final class SoftwareVideoDecoder {
 
     enum Failure: Error, CustomStringConvertible {
@@ -133,6 +137,23 @@ final class SoftwareVideoDecoder {
     private var filterSource: UnsafeMutablePointer<AVFilterContext>?
     private var filterSink: UnsafeMutablePointer<AVFilterContext>?
     private var filteredFrame: UnsafeMutablePointer<AVFrame>?
+    /// The time base the filter's frames are stamped in, which is NOT the
+    /// stream's: yadif and bwdif count in half ticks so a second field can sit
+    /// between two frames. Read as stream ticks, deinterlaced video ran at half
+    /// speed against its audio.
+    private var filterTimeBase = AVRational(num: 0, den: 1)
+    /// `frameGrid` for the filter's output, in `filterTimeBase`.
+    private var fieldGrid: FrameGrid?
+
+    /// The grid for frames straight from the decoder; `nil` for a stream of no
+    /// standard rate.
+    private let frameGrid: FrameGrid?
+    /// What the field-rate deinterlacer puts out, when that is a standard rate.
+    /// Progressive stretches pass through at half of it and still land on its
+    /// grid, on every other frame.
+    private let fieldRate: StandardFrameRate?
+    /// `AVStream.start_time`: where the grid's frame 0 is.
+    private let startTime: Int64?
 
     /// Kept so a hardware failure can rebuild the context in software mode.
     /// Optional only because `avcodec_parameters_free` takes a double pointer.
@@ -163,8 +184,10 @@ final class SoftwareVideoDecoder {
     ///     close the demuxer's stream while this decoder lives.
     ///   - timeBase: the stream time base; packet and frame timestamps arrive
     ///     in it and `CMTime`s are produced on it.
-    ///   - averageFrameRate: `AVStream.avg_frame_rate`, used only for the
-    ///     fallback frame duration.
+    ///   - averageFrameRate: `AVStream.avg_frame_rate`, for the frame grid and
+    ///     the fallback frame duration.
+    ///   - realFrameRate: `AVStream.r_frame_rate`, the grid's second opinion.
+    ///   - startTime: `AVStream.start_time` in `timeBase`, `nil` when unset.
     ///   - allowHardware: false forces the CPU path (tests, and a host that
     ///     wants deterministic pixel output).
     ///   - deinterlace: run decoded frames through `bwdif` (field-rate, so an
@@ -175,6 +198,8 @@ final class SoftwareVideoDecoder {
         codecpar: UnsafePointer<AVCodecParameters>,
         timeBase: AVRational,
         averageFrameRate: AVRational = AVRational(num: 0, den: 1),
+        realFrameRate: AVRational = AVRational(num: 0, den: 1),
+        startTime: Int64? = nil,
         allowHardware: Bool = true,
         deinterlace: Bool = false
     ) throws {
@@ -182,6 +207,11 @@ final class SoftwareVideoDecoder {
         self.codecName = avcodec_get_name(codecID).map { String(cString: $0) } ?? "unknown"
         self.timeBase = timeBase
         self.wantsDeinterlace = deinterlace
+        self.startTime = startTime
+        self.fieldRate = StandardFrameRate.detectFieldRate(average: averageFrameRate, real: realFrameRate)
+        self.frameGrid = StandardFrameRate.detect(average: averageFrameRate, real: realFrameRate).flatMap {
+            FrameGrid(rate: $0, sourceTimeBase: timeBase, startTime: startTime)
+        }
         // Deinterlacing only forfeits hardware decode when the deinterlacer
         // itself is CPU-only. With the VideoToolbox filter available there is
         // nothing to give up.
@@ -375,7 +405,7 @@ final class SoftwareVideoDecoder {
         if wantsDeinterlace {
             try filterAndEmit(frame, emit: emit)
         } else {
-            try emit(try makeSampleBuffer(from: frame))
+            try emit(try makeSampleBuffer(from: frame, timeBase: timeBase, grid: frameGrid))
         }
         return true
     }
@@ -420,7 +450,7 @@ final class SoftwareVideoDecoder {
             if wantsDeinterlace {
                 try filterAndEmit(frame, emit: emit)
             } else {
-                let sampleBuffer = try makeSampleBuffer(from: frame)
+                let sampleBuffer = try makeSampleBuffer(from: frame, timeBase: timeBase, grid: frameGrid)
                 try emit(sampleBuffer)
             }
         }
@@ -434,6 +464,11 @@ final class SoftwareVideoDecoder {
             try buildFilterGraph(for: decoded)
         }
         guard let filterSource, let filterSink, let filteredFrame else { return }
+        // The filter derives its timestamps from `pts` alone, and carries
+        // `best_effort_timestamp` along in the stream's ticks, not its own.
+        if decoded.pointee.pts == swift_AV_NOPTS_VALUE() {
+            decoded.pointee.pts = decoded.pointee.best_effort_timestamp
+        }
         try FFmpegError.check(
             av_buffersrc_add_frame(filterSource, decoded),
             "av_buffersrc_add_frame(bwdif)"
@@ -443,7 +478,7 @@ final class SoftwareVideoDecoder {
             if result == swift_AVERROR(EAGAIN) || result == swift_AVERROR_EOF() { return }
             try FFmpegError.check(result, "av_buffersink_get_frame(bwdif)")
             defer { av_frame_unref(filteredFrame) }
-            let sampleBuffer = try makeSampleBuffer(from: filteredFrame)
+            let sampleBuffer = try makeSampleBuffer(from: filteredFrame, timeBase: filterTimeBase, grid: fieldGrid)
             try emit(sampleBuffer)
         }
     }
@@ -457,7 +492,7 @@ final class SoftwareVideoDecoder {
             if result == swift_AVERROR(EAGAIN) || result == swift_AVERROR_EOF() { return }
             try FFmpegError.check(result, "av_buffersink_get_frame(bwdif drain)")
             defer { av_frame_unref(filteredFrame) }
-            let sampleBuffer = try makeSampleBuffer(from: filteredFrame)
+            let sampleBuffer = try makeSampleBuffer(from: filteredFrame, timeBase: filterTimeBase, grid: fieldGrid)
             try emit(sampleBuffer)
         }
     }
@@ -554,6 +589,15 @@ final class SoftwareVideoDecoder {
         filterSource = source
         filterSink = sink
         filteredFrame = filtered
+        let outputTimeBase = av_buffersink_get_time_base(sink)
+        filterTimeBase = outputTimeBase
+        fieldGrid = fieldRate.flatMap {
+            FrameGrid(
+                rate: $0, sourceTimeBase: outputTimeBase,
+                startTime: startTime.map { av_rescale_q($0, timeBase, outputTimeBase) },
+                roundingTicks: av_rescale_q(1, timeBase, outputTimeBase)
+            )
+        }
     }
 
     private func teardownFilterGraph() {
@@ -587,7 +631,12 @@ final class SoftwareVideoDecoder {
 
     // MARK: - Frame → CMSampleBuffer
 
-    private func makeSampleBuffer(from frame: UnsafeMutablePointer<AVFrame>) throws -> CMSampleBuffer {
+    /// - Parameters:
+    ///   - timeBase: what `frame` is stamped in — the stream's, or the filter's.
+    ///   - grid: the frame grid in that same time base, if the stream has one.
+    private func makeSampleBuffer(
+        from frame: UnsafeMutablePointer<AVFrame>, timeBase: AVRational, grid: FrameGrid?
+    ) throws -> CMSampleBuffer {
         let pixelBuffer = try pixelBuffer(for: frame)
 
         if formatDescription == nil
@@ -604,24 +653,27 @@ final class SoftwareVideoDecoder {
             formatDescription = description
         }
 
-        let rawPTS = frame.pointee.pts != swift_AV_NOPTS_VALUE()
+        // `pts` was already filled in for a filtered frame (`filterAndEmit`),
+        // whose best effort would be in the wrong time base.
+        let rawPTS = frame.pointee.pts != swift_AV_NOPTS_VALUE() || wantsDeinterlace
             ? frame.pointee.pts
             : frame.pointee.best_effort_timestamp
-        let presentationTime: CMTime = rawPTS != swift_AV_NOPTS_VALUE()
-            // Time base straight into the CMTime: value = ticks × num,
-            // timescale = den, so the source's exact rational survives instead
-            // of going through a Double.
-            ? CMTime(
-                value: CMTimeValue(rawPTS * Int64(timeBase.num)),
-                timescale: CMTimeScale(timeBase.den)
+        // Time base straight into the CMTime: value = ticks × num,
+        // timescale = den, so the source's exact rational survives instead
+        // of going through a Double.
+        let outputTimeBase = grid?.outputTimeBase ?? timeBase
+        func time(_ ticks: Int64) -> CMTime {
+            CMTime(
+                value: CMTimeValue(ticks * Int64(outputTimeBase.num)),
+                timescale: CMTimeScale(outputTimeBase.den)
             )
+        }
+        let presentationTime: CMTime = rawPTS != swift_AV_NOPTS_VALUE()
+            ? time(grid?.timestamp(rawPTS) ?? rawPTS)
             : .invalid
         let duration: CMTime = frame.pointee.duration > 0
-            ? CMTime(
-                value: CMTimeValue(frame.pointee.duration * Int64(timeBase.num)),
-                timescale: CMTimeScale(timeBase.den)
-            )
-            : nominalFrameDuration
+            ? time(grid?.duration(frame.pointee.duration) ?? frame.pointee.duration)
+            : grid.map { time($0.ticksPerFrame) } ?? nominalFrameDuration
 
         var timing = CMSampleTimingInfo(
             duration: duration,

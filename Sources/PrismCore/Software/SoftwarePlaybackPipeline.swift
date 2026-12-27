@@ -777,9 +777,11 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
     /// user asked, not where the GOP happened to start. `seekDiscardOrigin`
     /// bounds the window (see `acceptVideo`).
     private func beginDiscarding(upTo target: CMTime) {
-        // `<` semantics on a `<=` comparison: one microsecond back, so the frame
-        // exactly at the target survives.
-        discardVideoUpTo = target - CMTime(value: 1, timescale: 1_000_000)
+        // `<` semantics on a `<=` comparison, one millisecond back, so the frame
+        // at the target survives. Not a microsecond: the frame grid may stamp a
+        // frame half a source tick (0.5 ms in Matroska) before the container
+        // time a chapter or a host names it by.
+        discardVideoUpTo = target - CMTime(value: 1, timescale: 1000)
         discardAudioBefore = target
         seekDiscardOrigin = nil
         discardIsBounded = true
@@ -1145,15 +1147,16 @@ public final class SoftwarePlaybackPipeline: @unchecked Sendable {
                 // directly, `bwdif deint=interlaced` still passes progressive
                 // frames through untouched, so over-engaging costs the
                 // hardware route, never correctness.
-                let fieldOrder = stream.pointee.codecpar.pointee.field_order
-                let declaredInterlaced = fieldOrder == AV_FIELD_TT
-                    || fieldOrder == AV_FIELD_BB
-                    || fieldOrder == AV_FIELD_TB
-                    || fieldOrder == AV_FIELD_BT
+                let declaredInterlaced = VideoTrackInfo.CodedFieldOrder(
+                    stream.pointee.codecpar.pointee.field_order
+                ).isInterlaced
+                let startTime = stream.pointee.start_time
                 videoDecoder = try SoftwareVideoDecoder(
                     codecpar: stream.pointee.codecpar,
                     timeBase: stream.pointee.time_base,
                     averageFrameRate: stream.pointee.avg_frame_rate,
+                    realFrameRate: stream.pointee.r_frame_rate,
+                    startTime: startTime == swift_AV_NOPTS_VALUE() ? nil : startTime,
                     allowHardware: allowHardwareDecode,
                     deinterlace: declaredInterlaced
                 )

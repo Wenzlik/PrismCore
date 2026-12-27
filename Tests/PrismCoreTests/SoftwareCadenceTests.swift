@@ -1,0 +1,169 @@
+import Testing
+import Foundation
+import CoreMedia
+import Libavcodec
+import Libavformat
+import Libavutil
+@testable import PrismCore
+
+/// The software path's timestamps: standard-rate video on its exact frame grid,
+/// deinterlaced video at its real speed, and the rate measured for a source that
+/// states none.
+@Suite("Software frame cadence", .serialized)
+struct SoftwareCadenceTests {
+
+    private static let ntsc24 = AVRational(num: 24000, den: 1001)
+    private static let ntsc30 = AVRational(num: 30000, den: 1001)
+
+    private func fixture(_ name: String) throws -> URL {
+        let url = Bundle.module.url(forResource: "Fixtures/\(name)", withExtension: nil)
+            ?? Bundle.module.url(forResource: name, withExtension: nil, subdirectory: "Fixtures")
+        return try #require(url, "fixture \(name) missing from test bundle")
+    }
+
+    private func withVideoStream<T>(
+        of name: String,
+        _ body: (UnsafeMutablePointer<AVFormatContext>, UnsafeMutablePointer<AVStream>) throws -> T
+    ) throws -> T {
+        var input: UnsafeMutablePointer<AVFormatContext>?
+        try FFmpegError.check(avformat_open_input(&input, try fixture(name).path, nil, nil), "avformat_open_input")
+        defer { avformat_close_input(&input) }
+        let context = try #require(input)
+        try FFmpegError.check(avformat_find_stream_info(context, nil), "avformat_find_stream_info")
+        let index = av_find_best_stream(context, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
+        try #require(index >= 0)
+        return try body(context, try #require(context.pointee.streams[Int(index)]))
+    }
+
+    /// Decode the whole video stream on the CPU. `frameRate` relabels it, and
+    /// `retime` rewrites each packet's PTS, so one fixture can stand in for a
+    /// rate there is no fixture of.
+    private func decode(
+        _ name: String, deinterlace: Bool, frameRate: AVRational? = nil,
+        retime: ((Int64) -> Int64)? = nil
+    ) throws -> [CMSampleBuffer] {
+        try withVideoStream(of: name) { context, stream in
+            let decoder = try SoftwareVideoDecoder(
+                codecpar: stream.pointee.codecpar,
+                timeBase: stream.pointee.time_base,
+                averageFrameRate: frameRate ?? stream.pointee.avg_frame_rate,
+                startTime: stream.pointee.start_time,
+                allowHardware: false,
+                deinterlace: deinterlace
+            )
+            defer { decoder.close() }
+            var packetRef = av_packet_alloc()
+            defer { av_packet_free(&packetRef) }
+            let packet = try #require(packetRef)
+            var frames: [CMSampleBuffer] = []
+            while av_read_frame(context, packet) >= 0 {
+                defer { av_packet_unref(packet) }
+                guard packet.pointee.stream_index == stream.pointee.index else { continue }
+                if let retime {
+                    packet.pointee.pts = retime(packet.pointee.pts)
+                    packet.pointee.dts = swift_AV_NOPTS_VALUE()
+                }
+                try decoder.decode(packet) { frames.append($0) }
+            }
+            try decoder.decode(nil) { frames.append($0) }
+            return frames
+        }
+    }
+
+    private func presentationTimes(_ frames: [CMSampleBuffer]) -> [CMTime] {
+        frames.map(CMSampleBufferGetPresentationTimeStamp)
+    }
+
+    @Test("23.976 fps Matroska decodes to exact 1001/24000 frames, not 41/42 ms steps")
+    func progressiveIsOnTheGrid() throws {
+        let frames = try decode("grid_23976_bframes.mkv", deinterlace: false)
+        #expect(frames.count >= 287)
+        for (n, frame) in frames.enumerated() {
+            let pts = CMSampleBufferGetPresentationTimeStamp(frame)
+            #expect(pts == CMTime(value: Int64(n) * 1001, timescale: 24000), "frame \(n) at \(pts.seconds)")
+            #expect(CMSampleBufferGetDuration(frame) == CMTime(value: 1001, timescale: 24000))
+        }
+    }
+
+    @Test("A stream of no standard rate keeps its own timestamps")
+    func nonStandardRateIsUntouched() throws {
+        let frames = try decode(
+            "grid_23976_bframes.mkv", deinterlace: false, frameRate: AVRational(num: 2350, den: 100)
+        )
+        let milliseconds = presentationTimes(frames).prefix(4).map { CMTimeConvertScale($0, timescale: 1000, method: .default).value }
+        #expect(milliseconds == [0, 42, 83, 125])
+        #expect(frames.allSatisfy { CMSampleBufferGetPresentationTimeStamp($0).timescale == 1000 })
+    }
+
+    /// The filter stamps its output in half ticks. Read as whole ones, three
+    /// seconds of picture took six.
+    @Test("Deinterlaced 25i plays at its own speed, on the 50p grid")
+    func deinterlaced25() throws {
+        let frames = try decode("h264_interlaced.mkv", deinterlace: true)
+        #expect(frames.count > 120)
+        for (n, frame) in frames.enumerated() {
+            let pts = CMSampleBufferGetPresentationTimeStamp(frame)
+            #expect(pts == CMTime(value: Int64(n), timescale: 50), "field \(n) at \(pts.seconds)")
+            #expect(CMSampleBufferGetDuration(frame) == CMTime(value: 1, timescale: 50))
+        }
+    }
+
+    @Test("Deinterlaced 29.97i in milliseconds lands on the 59.94p grid")
+    func deinterlaced2997() throws {
+        let frames = try decode(
+            "h264_interlaced.mkv", deinterlace: true, frameRate: Self.ntsc30,
+            retime: { Int64((Double($0 / 40) * 1001 / 30).rounded()) }
+        )
+        #expect(frames.count > 120)
+        // The very last field's time is the filter's extrapolation past the end.
+        for (n, frame) in frames.dropLast().enumerated() {
+            let pts = CMSampleBufferGetPresentationTimeStamp(frame)
+            #expect(pts == CMTime(value: Int64(n) * 1001, timescale: 60000), "field \(n) at \(pts.seconds)")
+        }
+    }
+
+    @Test("Progressive film in interlaced carriage gets no grid, and keeps its real time through the filter")
+    func deinterlacedFilmHasNoGrid() throws {
+        let source = presentationTimes(try decode(
+            "h264_flagged_progressive.mkv", deinterlace: false, frameRate: AVRational(num: 0, den: 1)
+        ))
+        let filtered = presentationTimes(try decode("h264_flagged_progressive.mkv", deinterlace: true))
+        #expect(!source.isEmpty && filtered == source)
+    }
+
+    @Test("A seek to a frame's container time lands on that frame, though the grid stamps it earlier")
+    func seekToContainerTime() throws {
+        let video = RecordingVideoSink()
+        let timeline = RecordingTimeline()
+        let pipeline = SoftwarePlaybackPipeline(
+            videoSink: video, audioSink: RecordingAudioSink(), timeline: timeline, allowHardwareDecode: false
+        )
+        try pipeline.load(url: try fixture("grid_23976_bframes.mkv"))
+        defer { pipeline.stop() }
+        // Frame 97 is at 4045.7 ms, which Matroska writes as 4046.
+        pipeline.seek(to: CMTime(value: 4046, timescale: 1000))
+        pipeline.waitForFeedQueue()
+        let first = try #require(video.enqueued.first)
+        #expect(CMSampleBufferGetPresentationTimeStamp(first) == CMTime(value: 97 * 1001, timescale: 24000))
+        #expect(timeline.currentTime == CMSampleBufferGetPresentationTimeStamp(first))
+    }
+
+    @Test("A stream with neither frame rate is measured by the probe, and only by the probe")
+    func missingRateIsMeasured() throws {
+        try withVideoStream(of: "grid_23976_bframes.mkv") { context, stream in
+            stream.pointee.avg_frame_rate = AVRational(num: 0, den: 1)
+            stream.pointee.r_frame_rate = AVRational(num: 0, den: 1)
+
+            // The remuxer's describe must not read packets, so it cannot know.
+            let unread = try #require(SourceProbe.describe(input: context).video)
+            #expect(unread.frameRate == nil && unread.frameRateSource == .unknown)
+
+            let probed = try #require(SourceProbe.describe(input: context, verifyingInterlace: true).video)
+            #expect(probed.frameRate == 24000.0 / 1001)
+            #expect(probed.frameRateSource == .averageFrameRate)
+            // It travels with the context, so the grid has it too.
+            #expect(av_cmp_q(stream.pointee.avg_frame_rate, Self.ntsc24) == 0)
+            #expect(FrameGrid(stream: stream)?.ticksPerFrame == 1001)
+        }
+    }
+}

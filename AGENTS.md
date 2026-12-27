@@ -107,6 +107,11 @@ API surface.
 - **`AV_FRAME_FLAG_INTERLACED` is `1 << 3`.** `1 << 2` is `DISCARD`. Using the
   wrong one makes every stream look progressive and the mistake is invisible
   without a test.
+- **`yadif`/`bwdif` stamp their output in half the input's time base**
+  (`ff_yadif_config_output_common`), so a second field can sit between two
+  frames. Take `av_buffersink_get_time_base`, never the stream's: read as
+  stream ticks, deinterlaced video ran at half speed, and a test that only
+  asserted rising PTS did not notice.
 - **A subtitle codec context needs `pkt_timebase` set before `avcodec_open2`**,
   or `AVSubtitle.pts` stays `NOPTS` and every decoded event is silently
   dropped. Cost: 2000 PGS packets, 0 cues, no error anywhere.
