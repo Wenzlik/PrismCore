@@ -151,6 +151,9 @@ struct DisplayCriteriaChoiceTests {
             display: display(hdr: true, dv: false), frameRate: nil
         )
         #expect(choice.refreshRate == nil)
+        // What the panel is asked for then: film's 24000/1001, not 24.
+        #expect(DisplayCriteriaLogic.refreshRate(for: choice) == Float(24000.0 / 1001))
+        #expect(DisplayCriteriaLogic.refreshRate(for: .init(target: .sdr, refreshRate: 25)) == 25)
     }
 }
 

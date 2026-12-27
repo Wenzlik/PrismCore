@@ -36,6 +36,16 @@ public enum DisplayCriteriaLogic {
         previous == next
     }
 
+    /// The refresh rate a write asks for. Match Frame Rate keys off it even
+    /// when the range doesn't change, so an unknown rate still needs a
+    /// plausible value for the criteria to be well-formed (tvOS ignores it when
+    /// Match Frame Rate is off). 23.976 rather than 24: nearly all film and
+    /// episodic video is 24000/1001, and at exactly 24 Hz it repeats a frame
+    /// every 42 s.
+    static func refreshRate(for choice: DisplayCriteriaChoice) -> Float {
+        choice.refreshRate ?? Float(24000.0 / 1001.0)
+    }
+
     /// Will the panel present this session in HDR?
     ///
     /// `UIScreen.currentEDRHeadroom` is **not** a readout of the panel's HDMI
@@ -552,11 +562,7 @@ public final class DisplayCriteriaController {
             return .matchingDisabled
         }
 
-        // Match Frame Rate keys off the rate even when the range doesn't
-        // change, so an unknown rate still needs a plausible value for the
-        // description to be well-formed. 24 is film, and wrong-but-plausible
-        // beats absent: tvOS ignores the rate when Match Frame Rate is off.
-        let rate = choice.refreshRate ?? 24
+        let rate = DisplayCriteriaLogic.refreshRate(for: choice)
         let next = DisplayCriteriaLogic.WrittenCriteria(target: choice.target, refreshRate: rate)
         if DisplayCriteriaLogic.writeIsRedundant(previous: Self.active.criteria, next: next) {
             // Adopt the active criteria rather than merely observing them:
@@ -580,7 +586,7 @@ public final class DisplayCriteriaController {
         }
         let switchInFlight = manager.isDisplayModeSwitchInProgress
         manager.preferredDisplayCriteria = AVDisplayCriteria(
-            refreshRate: Float(rate), formatDescription: description
+            refreshRate: rate, formatDescription: description
         )
         written = next
         Self.active.wrote(next, switchInFlight: switchInFlight)

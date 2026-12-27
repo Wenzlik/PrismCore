@@ -345,6 +345,10 @@ public struct VideoTrackInfo: Sendable, Equatable {
             default: self = .unknown
             }
         }
+
+        /// Declared as fields, in any order: what puts the software path's
+        /// deinterlacer in the chain.
+        var isInterlaced: Bool { self != .progressive && self != .unknown }
     }
 
     /// A pixel (sample) aspect ratio, kept rational — `64/45` is exact where
@@ -970,6 +974,9 @@ public enum SourceProbe {
     ///   reported interlaced — the read consumes packets from `input`, so only
     ///   a one-shot probe context may ask for it. The remuxer's `describe`
     ///   call must not: its context's read position is the remux.
+    ///
+    ///   It also lets a video stream that states no frame rate at all have one
+    ///   measured from its packets, for the same reason and at the same cost.
     static func describe(
         input: UnsafeMutablePointer<AVFormatContext>,
         verifyingInterlace: Bool = false
@@ -1005,6 +1012,18 @@ public enum SourceProbe {
                     verifiedFieldOrder = decodedFramesLookInterlaced(
                         input: input, streamIndex: Int32(index), stream: stream
                     ) ? fieldOrder(from: par.field_order) : .progressive
+                }
+                // After the interlace check, which has to start decoding at the
+                // keyframe the context opens on. Written into the stream, not
+                // just reported: the context is what travels, and the frame
+                // grid and the software decoder read the rate off it.
+                if verifyingInterlace,
+                   !isKnown(stream.pointee.avg_frame_rate), !isKnown(stream.pointee.r_frame_rate),
+                   stream.pointee.disposition & AV_DISPOSITION_ATTACHED_PIC == 0,
+                   let rate = measureFrameRate(input: input, streamIndex: Int32(index), stream: stream) {
+                    stream.pointee.avg_frame_rate = AVRational(
+                        num: Int32(rate.numerator), den: Int32(rate.denominator)
+                    )
                 }
                 video = makeVideoInfo(
                     streamIndex: index, stream: stream,
@@ -1116,6 +1135,44 @@ public enum SourceProbe {
         // A lone flagged frame in a dozen is carriage noise; real interlaced
         // content flags them all. No decoded frames at all → believe the flag.
         return decoded == 0 || interlaced >= 2
+    }
+
+    private static func isKnown(_ rate: AVRational) -> Bool { rate.num > 0 && rate.den > 0 }
+
+    /// Read video packets until their timestamps name one standard frame rate.
+    /// Nothing is decoded. Bounded by packets here and by the probe's armed
+    /// budget; consumes packets from `input` — one-shot contexts only, and like
+    /// the interlace check it leaves the rewind to whoever adopts the context (a
+    /// seek here could cost a Matroska without Cues a scan of the whole file).
+    private static func measureFrameRate(
+        input: UnsafeMutablePointer<AVFormatContext>,
+        streamIndex: Int32,
+        stream: UnsafeMutablePointer<AVStream>
+    ) -> StandardFrameRate? {
+        guard let packet = av_packet_alloc() else { return nil }
+        var packetRef: UnsafeMutablePointer<AVPacket>? = packet
+        defer { av_packet_free(&packetRef) }
+
+        var pts: [Int64] = []
+        var dts: [Int64] = []
+        var videoPackets = 0
+        var packetsRead = 0
+        // Two seconds of 59.94 plus the B-frame tail: what telling it from 60
+        // can take in milliseconds. Most streams answer within 24–40 frames.
+        while videoPackets < 132, packetsRead < 480, av_read_frame(input, packet) >= 0 {
+            defer { av_packet_unref(packet) }
+            packetsRead += 1
+            guard packet.pointee.stream_index == streamIndex else { continue }
+            videoPackets += 1
+            if packet.pointee.pts != swift_AV_NOPTS_VALUE() { pts.append(packet.pointee.pts) }
+            if packet.pointee.dts != swift_AV_NOPTS_VALUE() { dts.append(packet.pointee.dts) }
+            // DTS only for a container that writes no PTS at all: a coded field
+            // may carry a DTS of its own and would read as double the rate.
+            if let rate = StandardFrameRate.measured(
+                timestamps: pts.isEmpty ? dts : pts, timeBase: stream.pointee.time_base
+            ) { return rate }
+        }
+        return nil
     }
 
     private static func makeVideoInfo(
