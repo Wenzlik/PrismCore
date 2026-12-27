@@ -10,6 +10,21 @@ source-compatible.)
 
 ### Fixed
 
+- **A caching client no longer replays segments from before an audio-delay
+  change.** After `setAudioDelaySeconds` the same segment URL serves new
+  bytes, but the loopback server sent every non-playlist response as
+  `max-age=86400, immutable`, so a client's HTTP cache could answer a seek
+  back with the old offset. Every loopback response is now
+  `Cache-Control: no-store`.
+
+- **A crashed session's segments are reclaimed after a minute, not an hour.**
+  The sweep waited an hour even when a directory's `.live` marker was
+  unlocked, which already proves its process is gone — so a relaunch right
+  after a crash or jetsam kept up to 1 GiB on disk. Such a directory now
+  needs to be only 60 s old (`markerGraceAge`), checked before the marker is
+  locked so a session still being created is never touched. Directories
+  without a marker keep the one-hour limit.
+
 - **An expired redirect target no longer ends playback.** With coordinated
   HTTP, `HTTPRangeInput` kept only the address a redirect led to, so a
   presigned CDN URL that expired after a long pause (401, 403, 404 or 410)

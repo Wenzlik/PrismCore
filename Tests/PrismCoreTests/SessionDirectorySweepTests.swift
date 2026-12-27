@@ -70,14 +70,42 @@ import os
         #expect(!exists(withoutMarker))
     }
 
-    @Test func keepsAFreshDirectory() throws {
+    /// The crash-and-relaunch case: the marker is unlocked, so its owner is
+    /// gone, and an hour's wait would only keep its segments on disk.
+    @Test func removesAnUnlockedMarkedDirectoryPastTheGraceAge() throws {
         defer { cleanUp() }
-        let fresh = try sessionDirectory(modified: Date().addingTimeInterval(-600))
-        let freshNoMarker = try sessionDirectory(modified: Date().addingTimeInterval(-600), marker: false)
+        let directory = try sessionDirectory(modified: Date().addingTimeInterval(-120))
+
+        #expect(sweeper().sweep() == [directory.lastPathComponent])
+        #expect(!exists(directory))
+    }
+
+    /// A new session's marker exists for a moment before it is locked.
+    @Test func keepsAnUnlockedMarkedDirectoryWithinTheGraceAge() throws {
+        defer { cleanUp() }
+        let directory = try sessionDirectory(modified: Date().addingTimeInterval(-10))
 
         #expect(sweeper().sweep() == [])
-        #expect(exists(fresh))
-        #expect(exists(freshNoMarker))
+        #expect(exists(directory))
+    }
+
+    /// Without a marker there is no proof of death, so the short grace age
+    /// must not apply. (Past `maxAge`: `removesAnOldUnlockedDirectory`.)
+    @Test func keepsAMarkerlessDirectoryUntilMaxAge() throws {
+        defer { cleanUp() }
+        let directory = try sessionDirectory(modified: Date().addingTimeInterval(-120), marker: false)
+
+        #expect(sweeper().sweep() == [])
+        #expect(exists(directory))
+    }
+
+    @Test func aRecentlyTouchedDirectoryIsKeptDespiteAnOldMarker() throws {
+        defer { cleanUp() }
+        let directory = try sessionDirectory(modified: old)
+        try fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: directory.path)
+
+        #expect(sweeper().sweep() == [])
+        #expect(exists(directory))
     }
 
     @Test func aRecentlyTouchedMarkerKeepsAnOldDirectory() throws {
