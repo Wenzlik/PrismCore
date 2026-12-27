@@ -103,6 +103,38 @@ struct FrameGridTests {
         #expect(StandardFrameRate.measured(timestamps: [], timeBase: Self.milliseconds) == nil)
     }
 
+    /// Swift traps on overflow, so before the check each of these took the
+    /// process down with it.
+    @Test("Timestamps at the ends of 64 bits are refused, never a trap")
+    func extremeTimestamps() {
+        let run = Array(Int64(1)...23)
+        let corrupt: [[Int64]] = [
+            [Int64.min + 1] + run,
+            run + [Int64.min + 1],
+            [Int64.min] + run,
+            [Int64.min + 1, Int64.max],
+            [Int64.min + 1] + run + [Int64.max],
+            Array((Int64.min + 1)...(Int64.min + 24)) + Array((Int64.max - 23)...Int64.max),
+        ]
+        for timestamps in corrupt {
+            for den in [Int32(24), 1000, 90_000] {
+                let timeBase = AVRational(num: 1, den: den)
+                #expect(StandardFrameRate.measured(timestamps: timestamps, timeBase: timeBase) == nil, "\(timestamps)")
+            }
+        }
+
+        // The same timestamps on a stream that does state its rate.
+        for start in [Int64(0), 7, -7] {
+            let grid = FrameGrid(rate: Self.ntsc24, sourceTimeBase: Self.milliseconds, startTime: start)!
+            for ticks in [Int64.min + 1, Int64.max, Int64.max / 24, Int64.min / 24] {
+                let exact = av_rescale_q(ticks, grid.sourceTimeBase, grid.outputTimeBase)
+                #expect(grid.timestamp(ticks) == exact)
+                #expect(grid.duration(ticks) == (ticks > 0 ? exact : ticks))
+            }
+        }
+        #expect(FrameGrid(rate: Self.ntsc24, sourceTimeBase: Self.milliseconds, startTime: Int64.max) == nil)
+    }
+
     @Test("Every rate's frame is a whole number of ticks")
     func timescales() {
         for rate in StandardFrameRate.all {

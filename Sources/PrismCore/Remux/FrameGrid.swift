@@ -105,10 +105,16 @@ struct StandardFrameRate: Sendable, Equatable {
     /// Timestamps arrive in decode order, so the newest few may still miss a
     /// B-frame between them: irregular steps are allowed at the end of the run
     /// only. Anywhere else they mean a variable rate, which is `nil`.
+    ///
+    /// The timestamps are the file's word, unchecked: a run whose span does not
+    /// fit in 64 bits is `nil` too. Every difference taken below is within that
+    /// span, so the one check keeps a corrupt timestamp from trapping the probe.
     static func measured(timestamps: [Int64], timeBase: AVRational) -> StandardFrameRate? {
         let minimumFrames = 24, reorderTail = 8
         guard timeBase.num > 0, timeBase.den > 0, timestamps.count >= minimumFrames else { return nil }
         let sorted = Set(timestamps).sorted()
+        guard let first = sorted.first, let last = sorted.last,
+              !last.subtractingReportingOverflow(first).overflow else { return nil }
         let steps = zip(sorted.dropFirst(), sorted).map { $0 - $1 }
         guard steps.count >= reorderTail else { return nil }
         let median = steps.sorted()[steps.count / 2]
@@ -182,8 +188,10 @@ struct FrameGrid {
         self.sourceTimeBase = sourceTimeBase
         ticksPerFrame = timescale * rate.denominator / rate.numerator
         let output = AVRational(num: 1, den: Int32(timescale))
+        let origin = startTime.map { av_rescale_q($0, sourceTimeBase, output) } ?? 0
+        guard Self.isInRange(origin) else { return nil }
         outputTimeBase = output
-        origin = startTime.map { av_rescale_q($0, sourceTimeBase, output) } ?? 0
+        self.origin = origin
         tolerance = av_rescale_q(roundingTicks, sourceTimeBase, output)
     }
 
@@ -199,11 +207,17 @@ struct FrameGrid {
         )
     }
 
+    /// Whether the grid's arithmetic can take this output tick. Timestamps come
+    /// from the file unchecked, and Swift traps on overflow; well inside 64 bits
+    /// the sums below cannot reach it. No real time is anywhere near the limit.
+    private static func isInRange(_ ticks: Int64) -> Bool { ticks.magnitude < 1 << 61 }
+
     /// A PTS or DTS, source ticks → output ticks.
     func timestamp(_ ticks: Int64) -> Int64 {
         guard ticks != swift_AV_NOPTS_VALUE() else { return ticks }
         // Exact: a source tick is a whole number of output ticks.
         let exact = av_rescale_q(ticks, sourceTimeBase, outputTimeBase)
+        guard Self.isInRange(exact) else { return exact }
         let step = ticksPerFrame
         let frames = Self.floorDivide(exact - origin + step / 2, step)
         let snapped = origin + frames * step
@@ -221,6 +235,7 @@ struct FrameGrid {
     func duration(_ ticks: Int64) -> Int64 {
         guard ticks > 0 else { return ticks }
         let exact = av_rescale_q(ticks, sourceTimeBase, outputTimeBase)
+        guard Self.isInRange(exact) else { return exact }
         let step = ticksPerFrame
         let snapped = (exact + step / 2) / step * step
         return snapped > 0 && abs(snapped - exact) <= tolerance ? snapped : exact
